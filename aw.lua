@@ -3026,7 +3026,7 @@ local autoPotions = {
 	running = false,
 	selected = {},
 	defaultDuration = 300, -- seconds a potion is assumed to last when the game doesn't say
-	drinkWait = 1.5,       -- seconds to wait for the drink when no drink animation can be detected
+	drinkWait = 6,       -- seconds to wait for the drink when no drink animation can be detected
 	usedAt = {},           -- [potionName] = clock of the last successful drink
 	retryAt = {},          -- [potionName] = clock before which a failed drink isn't retried
 }
