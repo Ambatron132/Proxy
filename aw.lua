@@ -32,6 +32,9 @@ end
 -- registers its own cleanup with onUnload. Running the script again unloads the previous copy first.
 local unloadState = { unloaded = false }
 local unloadHooks = {}
+
+-- true while Auto Potions has a potion in hand and is drinking it; the farms wait so they can't swap tools mid-drink
+local potionState = { drinking = false }
 local function onUnload(fn)
 	table.insert(unloadHooks, fn)
 end
@@ -329,6 +332,9 @@ local function isPickaxe(tool)
 end
 
 local function ensurePickaxeEquipped()
+	while potionState.drinking and not unloadState.unloaded do
+		task.wait(0.05)
+	end
 	local char = getCharacter()
 
 	local hum = getHumanoid()
@@ -1181,6 +1187,12 @@ local function mineRock(rockInfo, desiredOres)
 	local pausedByAura = false
 	
 	while oreFarm.enabled and rockModel.Parent and tick() - startTick < maxTime do
+		if potionState.drinking then
+			-- a potion is being drunk: hold still, and don't let the wait count against the rock's time
+			startTick = startTick + 0.05
+			task.wait(0.05)
+			continue
+		end
 		if killAura.engaged then
 			pausedByAura = true
 			startTick = startTick + 0.1
@@ -1607,6 +1619,9 @@ MainFarmTab:CreateSlider({
 
 -- Ensure Weapon is equipped (uses Backpack.Weapon as specified)
 local function ensureWeaponEquipped()
+	while potionState.drinking and not unloadState.unloaded do
+		task.wait(0.05)
+	end
 	local char = getCharacter()
 	local hum = getHumanoid()
 
@@ -3011,6 +3026,7 @@ local autoPotions = {
 	running = false,
 	selected = {},
 	defaultDuration = 300, -- seconds a potion is assumed to last when the game doesn't say
+	drinkWait = 1.5,       -- seconds to wait for the drink when no drink animation can be detected
 	usedAt = {},           -- [potionName] = clock of the last successful drink
 	retryAt = {},          -- [potionName] = clock before which a failed drink isn't retried
 }
@@ -3083,6 +3099,18 @@ AutoTab:CreateSlider({
 	end,
 })
 
+AutoTab:CreateSlider({
+	Name = "Drink Wait if No Animation (s)",
+	Range = { 0, 5 },
+	Increment = 0.5,
+	Suffix = "s",
+	CurrentValue = autoPotions.drinkWait,
+	Flag = "Auto_Potions_DrinkWait",
+	Callback = function(v)
+		autoPotions.drinkWait = v
+	end,
+})
+
 -- How long a drink lasts: read from the potion's own data when it has any, otherwise the slider value
 local POTION_DURATION_KEYS = { "Duration", "BuffDuration", "Time", "Length", "Lifetime" }
 local function potionDuration(name)
@@ -3143,8 +3171,10 @@ local function formatSeconds(seconds)
 	return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
 end
 
--- Equips the potion, uses it, then puts back whatever was in hand. Returns true on success,
--- false plus a reason otherwise ("missing" means it isn't in the backpack, which is not an error).
+-- Equips the potion, uses it and waits for the drink animation to play out before touching anything else,
+-- then puts back whatever was in hand. The farms hold still meanwhile (potionState.drinking), so nothing
+-- swaps the tool and cuts the drink short. Returns true on success, false plus a reason otherwise
+-- ("missing" means it isn't in the backpack, which is not an error).
 local function drinkPotion(name)
 	local char = LocalPlayer.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -3152,31 +3182,70 @@ local function drinkPotion(name)
 	local tool = (backpack and backpack:FindFirstChild(name)) or (char and char:FindFirstChild(name))
 	if not (hum and tool and tool:IsA("Tool")) then return false, "missing" end
 
-	local ok, rf = pcall(function()
+	local rfOk, rf = pcall(function()
 		return ReplicatedStorage.Shared.Packages.Knit.Services.ToolService.RF.ToolActivated
 	end)
-	if not (ok and rf) then return false, "remote" end
+	if not (rfOk and rf) then return false, "remote" end
 
-	local previous = char:FindFirstChildOfClass("Tool")
-	if previous ~= tool then
-		pcall(function() hum:EquipTool(tool) end)
-		task.wait(0.15)
-	end
+	local stillOn = function() return autoPotions.enabled and not unloadState.unloaded end
+	local success, reason = false, "failed"
 
-	local invoked, result = pcall(function()
-		return rf:InvokeServer(name)
+	potionState.drinking = true
+	local ran = pcall(function()
+		local previous = char:FindFirstChildOfClass("Tool")
+
+		-- 1. get the potion into your hand
+		if previous ~= tool then
+			pcall(function() hum:EquipTool(tool) end)
+			local t0 = tick()
+			while tool.Parent ~= char and tick() - t0 < 1 do
+				task.wait(0.03)
+			end
+		end
+
+		-- 2. let the equip animation finish, so it isn't mistaken for the drink
+		waitActionIdle(1, 0.08, stillOn)
+
+		-- 3. drink
+		local before = playingActionTracks()
+		local invoked, result = pcall(function()
+			return rf:InvokeServer(name)
+		end)
+
+		if invoked and result ~= false then
+			success = true
+
+			-- 4. wait for the drink animation to start, then for it to end
+			local started = false
+			local deadline = tick() + 0.8
+			while not started and tick() < deadline and stillOn() do
+				for track in pairs(playingActionTracks()) do
+					if not before[track] then started = true end
+				end
+				if not started then task.wait(0.03) end
+			end
+			if started then
+				waitActionIdle(8, 0.2, stillOn)
+			elseif (tonumber(autoPotions.drinkWait) or 0) > 0 then
+				-- no animation detected: wait out a fixed time instead
+				local t0 = tick()
+				while tick() - t0 < autoPotions.drinkWait and stillOn() do
+					task.wait(0.05)
+				end
+			end
+		end
+
+		-- 5. back to what you were holding (the weapon / pickaxe), or empty-handed if nothing was
+		if previous and previous ~= tool and previous.Parent then
+			pcall(function() hum:EquipTool(previous) end)
+		elseif not previous and tool.Parent == char then
+			pcall(function() hum:UnequipTools() end)
+		end
 	end)
-	task.wait(0.1)
+	potionState.drinking = false
 
-	-- back to what you were holding (the weapon / pickaxe), or empty-handed if nothing was
-	if previous and previous ~= tool and previous.Parent then
-		pcall(function() hum:EquipTool(previous) end)
-	elseif not previous then
-		pcall(function() hum:UnequipTools() end)
-	end
-
-	if invoked and result ~= false then return true end
-	return false, "failed"
+	if ran and success then return true end
+	return false, reason
 end
 
 local function autoPotionLoop()
@@ -3198,6 +3267,7 @@ local function autoPotionLoop()
 				elseif (autoPotions.retryAt[potionName] or 0) > now then
 					table.insert(lines, potionName .. ": failed, retrying soon")
 				else
+					setPotionStatus("Drinking " .. potionName .. "...")
 					local used, reason = drinkPotion(potionName)
 					if used then
 						autoPotions.usedAt[potionName] = tick()
