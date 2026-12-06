@@ -77,6 +77,7 @@ local oreFarm = {
 	scanDistance = 300,
 	showPath = true,
 	skipOccupied = true,
+	skipUnselectedOre = true, -- skip a rock whose showing ores include none of the selected ones
 	occupiedWindow = 3, -- seconds a rock stays "taken" after another player last damaged it
 }
 
@@ -251,6 +252,15 @@ MainFarmTab:CreateDropdown({
 		if type(opts) == "table" and #opts > 0 then
 			oreFarm.selectedOreTypes = opts
 		end
+	end,
+})
+
+MainFarmTab:CreateToggle({
+	Name = "Skip Rocks Showing Unselected Ore",
+	CurrentValue = true,
+	Flag = "Forge_SkipUnselectedOre",
+	Callback = function(v)
+		oreFarm.skipUnselectedOre = v and true or false
 	end,
 })
 
@@ -688,6 +698,9 @@ local function isRockOccupied(rockInfo)
 	return false
 end
 
+-- Set further down, once the ore helpers exist: true when a rock already shows ore and none of it is selected
+local rockShowsOnlyUnselectedOre
+
 -- Get nearest rock, excluding blacklisted ones
 local function getNearestRock(filteredRockTypes, blacklist)
 	local hrp = getHumanoidRootPart()
@@ -708,7 +721,8 @@ local function getNearestRock(filteredRockTypes, blacklist)
 		if not blacklist[info.model] then
 			if filteredRockTypes[info.rockType] then
 				local req = tonumber(info.requiredDamage)
-				if (not req or currentDmg >= req) and not isRockOccupied(info) then
+				if (not req or currentDmg >= req) and not isRockOccupied(info)
+					and not (rockShowsOnlyUnselectedOre and rockShowsOnlyUnselectedOre(info.model)) then
 					local dist = (info.core.Position - hrp.Position).Magnitude
 					if dist < bestDist then
 						bestDist = dist
@@ -1033,7 +1047,27 @@ local function walkToRock(rockInfo)
 end
 
 -- Ore detection inside a rock model
-local function getOreNamesForRock(rockModel)
+-- An ore counts as showing when its part (or any part inside it) isn't hidden. Ore that exists in the rock but
+-- hasn't been revealed yet (fully transparent or zero-sized) doesn't count, so it can't make the farm keep
+-- mining a rock whose visible ore is the wrong one.
+local function isOreShowing(inst)
+	local function partShows(part)
+		return part.Transparency < 0.95 and part.Size.Magnitude > 0.05
+	end
+	if inst:IsA("BasePart") then
+		return partShows(inst)
+	end
+	local sawPart = false
+	for _, d in ipairs(inst:GetDescendants()) do
+		if d:IsA("BasePart") then
+			sawPart = true
+			if partShows(d) then return true end
+		end
+	end
+	return not sawPart -- not a visual object at all (a plain tagged instance): take it at its word
+end
+
+local function getOreNamesForRock(rockModel, onlyShowing)
 	local names = {}
 	local rockFolder = rockModel:FindFirstChild("Rock")
 	if not rockFolder then return names end
@@ -1041,7 +1075,7 @@ local function getOreNamesForRock(rockModel)
 		local oreNameAttr = inst:GetAttribute("Ore")
 		if oreNameAttr then
 			local oreName = tostring(oreNameAttr)
-			if oreName ~= "" then
+			if oreName ~= "" and (not onlyShowing or isOreShowing(inst)) then
 				names[oreName] = true
 			end
 		end
@@ -1050,6 +1084,7 @@ local function getOreNamesForRock(rockModel)
 end
 
 local function hasDesiredOre(oreNames, desiredSet)
+	if desiredSet["Any"] then return true end
 	for name, _ in pairs(oreNames) do
 		if desiredSet[name] then
 			return true
@@ -1063,6 +1098,14 @@ local function rockHasAnyOre(oreNames)
 		return true
 	end
 	return false
+end
+
+-- Used by getNearestRock: a rock already showing ore that isn't selected isn't worth walking to
+rockShowsOnlyUnselectedOre = function(rockModel)
+	if not oreFarm.skipUnselectedOre then return false end
+	local shown = getOreNamesForRock(rockModel, true)
+	if not rockHasAnyOre(shown) then return false end
+	return not hasDesiredOre(shown, listToSet(oreFarm.selectedOreTypes))
 end
 
 -- Weak point (Critical Mining): a glowing spot that shows up on a rock while it's being mined.
@@ -1168,10 +1211,10 @@ local function mineRock(rockInfo, desiredOres)
 
 		faceRock(rockInfo, getWeakPointPosition(rockModel))
 
-		local oreNames = getOreNamesForRock(rockModel)
+		local oreNames = getOreNamesForRock(rockModel, true)
 		if rockHasAnyOre(oreNames) then
-			if hasDesiredOre(oreNames, desiredSet) then
-				-- Good ore, keep mining
+			if hasDesiredOre(oreNames, desiredSet) or not oreFarm.skipUnselectedOre then
+				-- Good ore (or skipping is switched off), keep mining
 				ourHitAt[rockModel] = os.clock()
 				pcall(function()
 					toolActivated:InvokeServer(unpack(args))
@@ -1180,7 +1223,10 @@ local function mineRock(rockInfo, desiredOres)
 					return "destroyed"
 				end
 			else
-				-- Wrong ore detected - BLACKLIST THIS ROCK
+				-- Ore is showing and none of it is selected: stop mining this rock
+				local shown = {}
+				for name in pairs(oreNames) do table.insert(shown, name) end
+				print("[Forge] Skipping rock, showing: " .. table.concat(shown, ", "))
 				return "switch"
 			end
 		else
