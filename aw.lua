@@ -3507,7 +3507,7 @@ end
 
 
 -- AUTO EXECUTE
--- Re-runs this script after you teleport to another server or place, using the executor's queue_on_teleport.
+-- Always on: re-runs this script after you teleport to another server or place, using the executor's queue_on_teleport.
 -- It needs a link to the script (a raw GitHub / Pastebin URL) because the queued code has to load it again.
 -- Your saved settings load with it, so farms that were on start again by themselves. Rejoining from the
 -- Roblox menu doesn't count as a teleport; for that, put the script in your executor's autoexec folder.
@@ -3517,7 +3517,7 @@ do
 		or (type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" and fluxus.queue_on_teleport)
 		or nil
 
-	local autoExec = { enabled = false, url = "", queued = false }
+	local autoExec = { enabled = true, url = "", queued = false } -- always on, there is no switch
 
 	local function buildLoader()
 		local url = (autoExec.url or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -3530,7 +3530,7 @@ do
 	end
 
 	local teleportConn = LocalPlayer.OnTeleport:Connect(function(state)
-		if not autoExec.enabled or unloadState.unloaded or not queueTeleport then return end
+		if unloadState.unloaded or not queueTeleport then return end
 		if state == Enum.TeleportState.Failed then
 			autoExec.queued = false
 			return
@@ -3560,29 +3560,24 @@ do
 		end,
 	})
 
-	SettingsTab:CreateToggle({
-		Name = "Auto Execute After Teleport",
-		CurrentValue = false,
-		Flag = "Forge_AutoExecute",
-		Callback = function(v)
-			autoExec.enabled = v and true or false
-			autoExec.queued = false
-			if not autoExec.enabled then return end
-			if not queueTeleport then
-				Rayfield:Notify({
-					Title = "Auto Execute",
-					Content = "This executor has no queue_on_teleport. Put the script in your executor's autoexec folder instead.",
-					Duration = 6,
-				})
-			elseif not buildLoader() then
-				Rayfield:Notify({
-					Title = "Auto Execute",
-					Content = "Paste the script's raw URL into Script URL first, it's what gets loaded after the teleport.",
-					Duration = 6,
-				})
-			end
-		end,
-	})
+	-- Always on: if there's nothing to load after a teleport (no URL yet, or no queue function), say so once
+	task.spawn(function()
+		task.wait(6) -- give the saved Script URL time to load from the config
+		if unloadState.unloaded then return end
+		if not queueTeleport then
+			Rayfield:Notify({
+				Title = "Auto Execute",
+				Content = "This executor has no queue_on_teleport. Put the script in your executor's autoexec folder instead.",
+				Duration = 6,
+			})
+		elseif not buildLoader() then
+			Rayfield:Notify({
+				Title = "Auto Execute",
+				Content = "Paste the script's raw URL into Script URL (Settings tab) so it can re-run after a teleport.",
+				Duration = 6,
+			})
+		end
+	end)
 end
 
 -- UNLOAD
