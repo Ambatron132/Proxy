@@ -1488,7 +1488,7 @@ local mobFarm = {
 	attackInterval = 0.1,
 	safeHealthPercent = 30,
 	mobsESPEnabled = false,
-	stopDistance = 8,   -- studs from the mob where the walk ends and the fight starts
+	stopDistance = 4,   -- studs from the mob where the walk ends and the fight starts (melee reach)
 }
 
 -- Build mob dropdown options from ReplicatedStorage.Assets.Mobs
@@ -1548,7 +1548,7 @@ MainFarmTab:CreateSlider({
 
 MainFarmTab:CreateSlider({
 	Name = "Mob Approach Distance",
-	Range = { 3, 15 },
+	Range = { 1, 15 },
 	Increment = 1,
 	Suffix = " studs",
 	CurrentValue = mobFarm.stopDistance,
@@ -1848,7 +1848,7 @@ end
 local function mobInReach(mobInfo)
 	local hrp = getHumanoidRootPart()
 	if not (hrp and mobInfo.hrp and mobInfo.hrp.Parent) then return false end
-	return flatDistance(hrp.Position, mobInfo.hrp.Position) <= (tonumber(mobFarm.stopDistance) or 8) + 2
+	return flatDistance(hrp.Position, mobInfo.hrp.Position) <= (tonumber(mobFarm.stopDistance) or 4) + 2
 end
 
 -- a ground point at the approach distance from the mob, on the side we're coming from
@@ -1856,7 +1856,7 @@ local function getMobApproachPoint(mobInfo, fromPos)
 	local mobPos = mobInfo.hrp.Position
 	local away = Vector3.new(fromPos.X - mobPos.X, 0, fromPos.Z - mobPos.Z)
 	if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
-	local stand = mobPos + away.Unit * (tonumber(mobFarm.stopDistance) or 8)
+	local stand = mobPos + away.Unit * (tonumber(mobFarm.stopDistance) or 4)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = { getCharacter(), mobInfo.model }
@@ -1944,13 +1944,26 @@ local function fightMob(mobInfo)
 	return "stopped"
 end
 
+local MobFarmStatus = MainFarmTab:CreateParagraph({ Title = "Mob Farm", Content = "Idle" })
+local lastMobStatus
+local function setMobStatus(text)
+	if text == lastMobStatus then return end
+	lastMobStatus = text
+	pcall(function()
+		MobFarmStatus:Set({ Title = "Mob Farm", Content = text })
+	end)
+end
+
 MainFarmTab:CreateToggle({
 	Name = "Auto Farm Mobs",
 	CurrentValue = false,
 	Flag = "Forge_AutoFarmMobs",
 	Callback = function(v)
 		mobFarm.enabled = v and true or false
-		if not mobFarm.enabled then return end
+		if not mobFarm.enabled then
+			setMobStatus("Idle")
+			return
+		end
 		task.spawn(function()
 			local mobBlacklist = {} -- mobs we couldn't reach
 			local blacklistCleanupTimer = tick()
@@ -1971,6 +1984,7 @@ MainFarmTab:CreateToggle({
 				-- Ensure the weapon is equipped
 				local weapon = ensureWeaponEquipped()
 				if not weapon then
+					setMobStatus("No weapon found in your backpack")
 					task.wait(0.1)
 					continue
 				end
@@ -1978,7 +1992,18 @@ MainFarmTab:CreateToggle({
 				-- Nearest selected mob inside the scan distance, skipping blacklisted ones
 				local selectedSet = listToSet(mobFarm.selectedMobs)
 				local target = getNearestMob(selectedSet, mobBlacklist, oreFarm.scanDistance)
+				if target and isMobGone(target.model) then
+					-- a corpse that is still sitting in Living: don't walk to it
+					mobBlacklist[target.model] = true
+					continue
+				end
 				if not target then
+					if #mobFarm.selectedMobs == 0 then
+						setMobStatus("No mob selected, pick one in the Mobs dropdown")
+					else
+						setMobStatus(string.format("Looking for %s within %d studs...",
+							table.concat(mobFarm.selectedMobs, ", "), tonumber(oreFarm.scanDistance) or 0))
+					end
 					-- nothing valid right now: look again next frame, so a mob is picked up the moment it
 					-- appears or comes into the scan distance. Blacklisted mobs get a fresh chance every 2s.
 					if next(mobBlacklist) and tick() - lastBlacklistClear > 2 then
@@ -1990,7 +2015,12 @@ MainFarmTab:CreateToggle({
 				end
 
 				-- Walk to it (pathfind + sprint); unreachable mobs get skipped
+				setMobStatus(string.format("Walking to %s (%d studs)", target.mobType or target.model.Name,
+					math.floor((target.hrp.Position - getHumanoidRootPart().Position).Magnitude)))
 				if not walkToMob(target) then
+					if not isMobGone(target.model) then
+						setMobStatus(string.format("Can't reach %s, skipping it", target.mobType or target.model.Name))
+					end
 					mobBlacklist[target.model] = true
 					RunService.Heartbeat:Wait()
 					continue
@@ -2002,6 +2032,7 @@ MainFarmTab:CreateToggle({
 				end
 
 				-- Fight it; "far" and "dead" just loop: walk to it again, or pick the next mob straight away
+				setMobStatus("Fighting " .. (target.mobType or target.model.Name))
 				fightMob(target)
 			end
 		end)
