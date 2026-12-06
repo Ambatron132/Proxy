@@ -1489,7 +1489,6 @@ local mobFarm = {
 	safeHealthPercent = 30,
 	mobsESPEnabled = false,
 	stopDistance = 8,   -- studs from the mob where the walk ends and the fight starts
-	maxFightTime = 25,  -- seconds on one mob before it is treated as stuck/unkillable and skipped
 }
 
 -- Build mob dropdown options from ReplicatedStorage.Assets.Mobs
@@ -1559,17 +1558,6 @@ MainFarmTab:CreateSlider({
 	end,
 })
 
-MainFarmTab:CreateSlider({
-	Name = "Max Fight Time per Mob (s)",
-	Range = { 5, 60 },
-	Increment = 5,
-	Suffix = "s",
-	CurrentValue = mobFarm.maxFightTime,
-	Flag = "Forge_MobMaxFightTime",
-	Callback = function(value)
-		mobFarm.maxFightTime = value
-	end,
-})
 
 -- Ensure Weapon is equipped (uses Backpack.Weapon as specified)
 local function ensureWeaponEquipped()
@@ -1841,7 +1829,7 @@ end
 
 -- Auto Farm Mobs works like Auto Farm Ores: pick the nearest selected mob inside the scan distance, pathfind
 -- to it (sprinting, path line drawn), stop at the approach distance, face it and fight until it dies. Mobs that
--- can't be reached or that take too long are blacklisted for a while and the next one is picked.
+-- can't be reached are blacklisted for a while and the next one is picked.
 local function flatDistance(a, b)
 	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
 end
@@ -1930,14 +1918,12 @@ local function faceMob(mobInfo)
 	hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + to)
 end
 
--- Fights one mob. Returns "dead", "far" (it got away: walk to it again), "hurt" (health low: retreat),
--- "timeout" (stuck or unkillable: skip it) or "stopped".
+-- Fights one mob until it dies. Returns "dead", "far" (it got away: walk to it again), "hurt" (health low:
+-- retreat) or "stopped". There is no time limit on a fight.
 local function fightMob(mobInfo)
-	local startTick = tick()
 	while mobFarm.enabled do
 		if isMobGone(mobInfo.model) then return "dead" end
 		if isLowHealthForMobs() then return "hurt" end
-		if tick() - startTick > (tonumber(mobFarm.maxFightTime) or 25) then return "timeout" end
 		if not mobInReach(mobInfo) then return "far" end
 		if not ensureWeaponEquipped() then
 			task.wait(0.1)
@@ -1966,8 +1952,9 @@ MainFarmTab:CreateToggle({
 		mobFarm.enabled = v and true or false
 		if not mobFarm.enabled then return end
 		task.spawn(function()
-			local mobBlacklist = {} -- mobs we couldn't reach or couldn't kill
+			local mobBlacklist = {} -- mobs we couldn't reach
 			local blacklistCleanupTimer = tick()
+			local lastBlacklistClear = 0
 
 			while mobFarm.enabled do
 				-- Clean blacklist every 30 seconds (mobs respawn, paths open up)
@@ -1992,16 +1979,20 @@ MainFarmTab:CreateToggle({
 				local selectedSet = listToSet(mobFarm.selectedMobs)
 				local target = getNearestMob(selectedSet, mobBlacklist, oreFarm.scanDistance)
 				if not target then
-					-- nothing valid found: forget the blacklist and look again
-					table.clear(mobBlacklist)
-					task.wait(0.5)
+					-- nothing valid right now: look again next frame, so a mob is picked up the moment it
+					-- appears or comes into the scan distance. Blacklisted mobs get a fresh chance every 2s.
+					if next(mobBlacklist) and tick() - lastBlacklistClear > 2 then
+						table.clear(mobBlacklist)
+						lastBlacklistClear = tick()
+					end
+					RunService.Heartbeat:Wait()
 					continue
 				end
 
 				-- Walk to it (pathfind + sprint); unreachable mobs get skipped
 				if not walkToMob(target) then
 					mobBlacklist[target.model] = true
-					task.wait(0.1)
+					RunService.Heartbeat:Wait()
 					continue
 				end
 
@@ -2010,12 +2001,8 @@ MainFarmTab:CreateToggle({
 					continue
 				end
 
-				-- Fight it
-				local result = fightMob(target)
-				if result == "timeout" then
-					mobBlacklist[target.model] = true
-				end
-				-- "far" and "dead" just loop: walk to it again, or pick the next mob (no wait)
+				-- Fight it; "far" and "dead" just loop: walk to it again, or pick the next mob straight away
+				fightMob(target)
 			end
 		end)
 	end,
