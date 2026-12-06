@@ -2931,7 +2931,11 @@ local AutoPotSection = AutoTab:CreateSection("auto use poitions")
 
 local autoPotions = {
 	enabled = false,
+	running = false,
 	selected = {},
+	defaultDuration = 300, -- seconds a potion is assumed to last when the game doesn't say
+	usedAt = {},           -- [potionName] = clock of the last successful drink
+	retryAt = {},          -- [potionName] = clock before which a failed drink isn't retried
 }
 
 local AutoPotStatus = AutoTab:CreateParagraph({
@@ -2939,23 +2943,31 @@ local AutoPotStatus = AutoTab:CreateParagraph({
 	Content = "Idle",
 })
 
+local lastPotionStatus
 local function setPotionStatus(text)
+	if text == lastPotionStatus then return end
+	lastPotionStatus = text
 	if AutoPotStatus then
-		AutoPotStatus:Set({
-			Title = "Potions Status",
-			Content = text,
-		})
+		pcall(function()
+			AutoPotStatus:Set({
+				Title = "Potions Status",
+				Content = text,
+			})
+		end)
 	end
-	print("[Auto Potions]", text)
+end
+
+local function potionFolder()
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	local extras = assets and assets:FindFirstChild("Extras")
+	return extras and extras:FindFirstChild("Potion")
 end
 
 local function buildPotionOptions()
-	local potFolder = ReplicatedStorage:FindFirstChild("Assets")
-	potFolder = potFolder and potFolder:FindFirstChild("Extras") or nil
-	potFolder = potFolder and potFolder:FindFirstChild("Potion") or nil
 	local names = {}
-	if potFolder then
-		for _, inst in ipairs(potFolder:GetChildren()) do
+	local folder = potionFolder()
+	if folder then
+		for _, inst in ipairs(folder:GetChildren()) do
 			if inst.Name and typeof(inst.Name) == "string" then
 				table.insert(names, inst.Name)
 			end
@@ -2982,45 +2994,153 @@ AutoTab:CreateDropdown({
 	end,
 })
 
-local function autoPotionLoop()
-	local toolRF = ReplicatedStorage
-		:WaitForChild("Shared")
-		:WaitForChild("Packages")
-		:WaitForChild("Knit")
-		:WaitForChild("Services")
-		:WaitForChild("ToolService")
-		:WaitForChild("RF")
-		:WaitForChild("ToolActivated")
+AutoTab:CreateSlider({
+	Name = "Default Potion Duration (s)",
+	Range = { 30, 3600 },
+	Increment = 30,
+	Suffix = "s",
+	CurrentValue = autoPotions.defaultDuration,
+	Flag = "Auto_Potions_Duration",
+	Callback = function(v)
+		autoPotions.defaultDuration = v
+	end,
+})
 
+-- How long a drink lasts: read from the potion's own data when it has any, otherwise the slider value
+local POTION_DURATION_KEYS = { "Duration", "BuffDuration", "Time", "Length", "Lifetime" }
+local function potionDuration(name)
+	local folder = potionFolder()
+	local template = folder and folder:FindFirstChild(name)
+	if template then
+		for _, key in ipairs(POTION_DURATION_KEYS) do
+			local v = tonumber(template:GetAttribute(key))
+			if not v then
+				local child = template:FindFirstChild(key, true)
+				if child and child:IsA("ValueBase") then
+					v = tonumber(child.Value)
+				end
+			end
+			if v and v > 0 and v < 86400 then return v end
+		end
+	end
+	return autoPotions.defaultDuration
+end
+
+-- Text of any "Active Boosts" style label on screen, lower-cased, refreshed every few seconds. If a potion's
+-- full name shows up in it, that potion is already running and gets left alone.
+local boostCache = { text = "", at = 0 }
+local function boostsText()
+	local now = tick()
+	if now - boostCache.at < 3 then return boostCache.text end
+	boostCache.at = now
+	local found = {}
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if pg then
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible then
+				local t = d.Text
+				if t ~= "" and (t:find("Boost", 1, true) or t:find("Buff", 1, true)) then
+					table.insert(found, string.lower(t))
+				end
+			end
+		end
+	end
+	boostCache.text = table.concat(found, " | ")
+	return boostCache.text
+end
+
+local function potionTimeLeft(name)
+	local usedAt = autoPotions.usedAt[name]
+	if not usedAt then return nil end
+	local left = potionDuration(name) - (tick() - usedAt)
+	return left > 0 and left or nil
+end
+
+local function isPotionActive(name)
+	if potionTimeLeft(name) then return true end
+	return boostsText():find(string.lower(name), 1, true) ~= nil
+end
+
+local function formatSeconds(seconds)
+	seconds = math.max(0, math.floor(seconds))
+	return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
+end
+
+-- Equips the potion, uses it, then puts back whatever was in hand. Returns true on success,
+-- false plus a reason otherwise ("missing" means it isn't in the backpack, which is not an error).
+local function drinkPotion(name)
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	local tool = (backpack and backpack:FindFirstChild(name)) or (char and char:FindFirstChild(name))
+	if not (hum and tool and tool:IsA("Tool")) then return false, "missing" end
+
+	local ok, rf = pcall(function()
+		return ReplicatedStorage.Shared.Packages.Knit.Services.ToolService.RF.ToolActivated
+	end)
+	if not (ok and rf) then return false, "remote" end
+
+	local previous = char:FindFirstChildOfClass("Tool")
+	if previous ~= tool then
+		pcall(function() hum:EquipTool(tool) end)
+		task.wait(0.15)
+	end
+
+	local invoked, result = pcall(function()
+		return rf:InvokeServer(name)
+	end)
+	task.wait(0.1)
+
+	-- back to what you were holding (the weapon / pickaxe), or empty-handed if nothing was
+	if previous and previous ~= tool and previous.Parent then
+		pcall(function() hum:EquipTool(previous) end)
+	elseif not previous then
+		pcall(function() hum:UnequipTools() end)
+	end
+
+	if invoked and result ~= false then return true end
+	return false, "failed"
+end
+
+local function autoPotionLoop()
+	if autoPotions.running then return end
+	autoPotions.running = true
 	setPotionStatus("Auto potions running...")
+
 	while autoPotions.enabled do
 		if #autoPotions.selected == 0 then
 			setPotionStatus("No potions selected")
-			wait(1)
 		else
-			local usedSomething = false
+			local lines = {}
 			for _, potionName in ipairs(autoPotions.selected) do
-				local backpack = LocalPlayer:FindFirstChild("Backpack")
-				local tool = backpack and backpack:FindFirstChild(potionName)
-				if tool and tool:IsA("Tool") then
-					setPotionStatus("Using potion: " .. potionName)
-					-- Equip tool
-					pcall(function()
-						LocalPlayer.Character.Humanoid:EquipTool(tool)
-					end)
-					-- Invoke server to activate
-					pcall(function()
-						toolRF:InvokeServer(potionName)
-					end)
-					usedSomething = true
+				if not autoPotions.enabled then break end
+				local now = tick()
+				if isPotionActive(potionName) then
+					local left = potionTimeLeft(potionName)
+					table.insert(lines, potionName .. ": active" .. (left and (" (" .. formatSeconds(left) .. " left)") or ""))
+				elseif (autoPotions.retryAt[potionName] or 0) > now then
+					table.insert(lines, potionName .. ": failed, retrying soon")
+				else
+					local used, reason = drinkPotion(potionName)
+					if used then
+						autoPotions.usedAt[potionName] = tick()
+						autoPotions.retryAt[potionName] = nil
+						table.insert(lines, potionName .. ": used")
+						task.wait(0.3)
+					elseif reason == "missing" then
+						table.insert(lines, potionName .. ": none in backpack")
+					else
+						autoPotions.retryAt[potionName] = tick() + 10
+						table.insert(lines, potionName .. ": failed (" .. tostring(reason) .. ")")
+					end
 				end
 			end
-			if not usedSomething then
-				setPotionStatus("No selected potions found in backpack")
-			end
-			wait(1)
+			setPotionStatus(#lines > 0 and table.concat(lines, "\n") or "Idle")
 		end
+		task.wait(1)
 	end
+
+	autoPotions.running = false
 	setPotionStatus("Auto potions stopped")
 end
 
@@ -3029,13 +3149,22 @@ AutoTab:CreateToggle({
 	CurrentValue = false,
 	Flag = "Auto_Potions_Enable",
 	Callback = function(v)
-		autoPotions.enabled = v
+		autoPotions.enabled = v and true or false
 		if autoPotions.enabled then
 			setPotionStatus("Starting auto potions...")
-			spawn(autoPotionLoop)
+			task.spawn(autoPotionLoop)
 		else
 			setPotionStatus("Stopped")
 		end
+	end,
+})
+
+AutoTab:CreateButton({
+	Name = "Reset Potion Timers",
+	Callback = function()
+		table.clear(autoPotions.usedAt)
+		table.clear(autoPotions.retryAt)
+		boostCache.at = 0
 	end,
 })
 
@@ -3593,5 +3722,10 @@ do
 		Callback = unloadScript,
 	})
 end
+
+-- AUTO SAVE / LOAD CONFIG
+-- Rayfield writes the config file by itself whenever a setting changes (every element has a Flag), but it only
+-- loads one back when asked. This runs last, once every tab exists, so each saved value finds its control.
+pcall(function() Rayfield:LoadConfiguration() end)
 
 end)
