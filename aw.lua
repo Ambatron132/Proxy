@@ -2020,10 +2020,17 @@ MainFarmTab:CreateToggle({
 					continue
 				end
 
-				attackMob(target)
-				local interval = tonumber(mobFarm.attackInterval) or 0.1
-				if interval < 0.02 then interval = 0.02 end
-				wait(interval)
+				-- A ready skill (Z / X toggles) takes the place of this swing: swinging blocks a skill from coming
+				-- out, so castAuraSkill stops swinging, presses the key, and waits for the skill to play out.
+				local skill = nextReadySkill()
+				if skill then
+					castAuraSkill(skill, target, function() return mobFarm.enabled end)
+				else
+					attackMob(target)
+					local interval = tonumber(mobFarm.attackInterval) or 0.1
+					if interval < 0.02 then interval = 0.02 end
+					wait(interval)
+				end
 			end
 			stopMobHold()
 		end)
