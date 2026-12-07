@@ -2959,20 +2959,50 @@ end
 -- Researched flow (bloxinformer / nerdschalk guides): you stand at the Forge (centre of Stonewake's Cross) and
 -- interact with the crucible. That opens the forging menu, where you pick ores (and Weapon or Armor), press
 -- Forge, and the Melt, Pour and Hammer minigames follow.
--- This finds the crucible's ProximityPrompt, walks up to it and fires it, whenever the menu isn't already open
--- and no forge is running. It looks for prompts named like crucible / forge / smelt / furnace, and it also
--- learns: if you open the menu yourself once, the prompt you used is remembered and used from then on.
+-- This opens that menu from wherever you are, without moving you:
+--   1. it finds the crucible's ProximityPrompt (by name, or the one you used last time) and fires it with its
+--      range limits lifted on your side only, then puts the prompt's settings back;
+--   2. if that doesn't open it, it tries the game's own Open...Forge style functions on its Knit controllers;
+--   3. only if "Walk To Crucible If Needed" is on, and the first two fail, does it walk to the crucible.
+-- It only acts when the menu isn't open, no forge is running, and no farm or potion drink is in progress.
 -- Picking ores and pressing Forge is still up to you.
 do
 	local ProximityPromptService = game:GetService("ProximityPromptService")
 
+	local SAVE_FOLDER = "TheForgeBotFarm"
+	local SAVE_PATH = SAVE_FOLDER .. "/crucible.json"
+
 	local forgeOpen = {
 		enabled = false,
 		running = false,
-		retry = 6,       -- seconds between attempts
-		prompt = nil,    -- the crucible's ProximityPrompt (found by name, or learned)
+		retry = 6,           -- seconds between attempts
+		walkFallback = false,
+		prompt = nil,        -- the crucible's ProximityPrompt (found by name, or learned)
+		pos = nil,           -- where the crucible is, remembered so it can be streamed in from far away
 		lastTry = 0,
 	}
+
+	-- the crucible's position is remembered between sessions
+	pcall(function()
+		if type(isfile) == "function" and type(readfile) == "function" and isfile(SAVE_PATH) then
+			local data = HttpService:JSONDecode(readfile(SAVE_PATH))
+			if type(data) == "table" and tonumber(data.x) and tonumber(data.y) and tonumber(data.z) then
+				forgeOpen.pos = Vector3.new(data.x, data.y, data.z)
+			end
+		end
+	end)
+
+	local function rememberPosition(pos)
+		if not pos then return end
+		forgeOpen.pos = pos
+		pcall(function()
+			if type(writefile) ~= "function" then return end
+			if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(SAVE_FOLDER) then
+				makefolder(SAVE_FOLDER)
+			end
+			writefile(SAVE_PATH, HttpService:JSONEncode({ x = pos.X, y = pos.Y, z = pos.Z }))
+		end)
+	end
 
 	local ForgeOpenStatus = ForgeTab:CreateParagraph({ Title = "Forge Menu", Content = "Idle" })
 	local lastOpenStatus
@@ -3055,7 +3085,7 @@ do
 		local hrp = getHumanoidRootPart()
 		local best, bestScore, bestDist
 		for _, d in ipairs(workspace:GetDescendants()) do
-			if d:IsA("ProximityPrompt") and d.Enabled then
+			if d:IsA("ProximityPrompt") then
 				local text = describePrompt(d)
 				local score = 0
 				for _, word in ipairs(GOOD_WORDS) do
@@ -3089,42 +3119,110 @@ do
 		return ok
 	end
 
-	local function openForgeMenu()
-		local prompt = forgeOpen.prompt
-		if not (prompt and prompt.Parent) then
-			setOpenStatus("Looking for the crucible...")
-			prompt = findCruciblePrompt()
-			forgeOpen.prompt = prompt
+	-- fire the prompt from where you stand: lift its range / line-of-sight / hold limits on this client only,
+	-- fire it, then put every setting back
+	local function fireFromHere(prompt)
+		local lifted = { MaxActivationDistance = 100000, RequiresLineOfSight = false, HoldDuration = 0, Enabled = true }
+		local original = {}
+		for name, value in pairs(lifted) do
+			pcall(function()
+				original[name] = prompt[name]
+				prompt[name] = value
+			end)
 		end
+		local fired = triggerPrompt(prompt)
+		task.wait(1.2)
+		for name, value in pairs(original) do
+			pcall(function() prompt[name] = value end)
+		end
+		return fired
+	end
+
+	-- the game's own way in, if its Knit controllers expose one (something like OpenForge / OpenCrucibleMenu)
+	local function tryControllerOpen()
+		local ok, knit = pcall(function()
+			return require(ReplicatedStorage.Shared.Packages.Knit)
+		end)
+		if not (ok and type(knit) == "table" and type(knit.GetController) == "function") then return false end
+		for _, controllerName in ipairs({ "ForgeController", "UIController" }) do
+			local okc, controller = pcall(knit.GetController, controllerName)
+			if okc and type(controller) == "table" then
+				for key, value in pairs(controller) do
+					if type(key) == "string" and type(value) == "function" then
+						local lower = string.lower(key)
+						if lower:find("open", 1, true) and (lower:find("forge", 1, true)
+							or lower:find("crucible", 1, true) or lower:find("smelt", 1, true)) then
+							pcall(value, controller)
+							task.wait(0.8)
+							if isForgeMenuOpen() then return true end
+						end
+					end
+				end
+			end
+		end
+		return false
+	end
+
+	-- the crucible's prompt, streamed in first if the world around it isn't loaded where you are
+	local function locatePrompt()
+		local prompt = forgeOpen.prompt
+		if prompt and prompt.Parent then return prompt end
+		prompt = findCruciblePrompt()
+		if not prompt and forgeOpen.pos then
+			setOpenStatus("Loading the area around the crucible...")
+			pcall(function() LocalPlayer:RequestStreamAroundAsync(forgeOpen.pos, 5) end)
+			prompt = findCruciblePrompt()
+		end
+		forgeOpen.prompt = prompt
+		if prompt then rememberPosition(promptPosition(prompt)) end
+		return prompt
+	end
+
+	local function openForgeMenu()
+		local prompt = locatePrompt()
 		if not prompt then
-			setOpenStatus("Can't find the crucible's prompt. Open the forge menu yourself once and it will be remembered.")
+			setOpenStatus("Can't find the crucible from here. Open the forge menu yourself once, near it, and it will be remembered.")
 			return false
 		end
 
-		local pos = promptPosition(prompt)
-		local hrp = getHumanoidRootPart()
-		if not (pos and hrp) then return false end
-
-		-- walk (tween) up next to it if we're out of range
-		local reach = tonumber(prompt.MaxActivationDistance) or 10
-		if (hrp.Position - pos).Magnitude > reach - 1 then
-			setOpenStatus("Going to the crucible...")
-			local away = Vector3.new(hrp.Position.X - pos.X, 0, hrp.Position.Z - pos.Z)
-			if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
-			local stand = pos + away.Unit * math.min(4, reach * 0.5) + Vector3.new(0, 2, 0)
-			pcall(function()
-				tweenToPosition(stand, oreFarm.tweenSpeed)
-			end)
-		end
-
+		-- 1. from where you stand
 		setOpenStatus("Opening the forge menu...")
-		local fired = triggerPrompt(prompt)
-		task.wait(1.2)
+		fireFromHere(prompt)
 		if isForgeMenuOpen() then
 			setOpenStatus("Forge menu open")
 			return true
 		end
-		setOpenStatus(fired and "Used the crucible but the menu didn't open, will retry" or "Couldn't use the crucible, will retry")
+
+		-- 2. the game's own open function
+		if tryControllerOpen() then
+			setOpenStatus("Forge menu open")
+			return true
+		end
+
+		-- 3. walking up to it, only if allowed
+		if forgeOpen.walkFallback then
+			local pos = promptPosition(prompt)
+			local hrp = getHumanoidRootPart()
+			if pos and hrp then
+				setOpenStatus("Opening from here didn't work, walking to the crucible...")
+				local reach = tonumber(prompt.MaxActivationDistance) or 10
+				local away = Vector3.new(hrp.Position.X - pos.X, 0, hrp.Position.Z - pos.Z)
+				if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
+				local stand = pos + away.Unit * math.min(4, reach * 0.5) + Vector3.new(0, 2, 0)
+				pcall(function()
+					tweenToPosition(stand, oreFarm.tweenSpeed)
+				end)
+				triggerPrompt(prompt)
+				task.wait(1.2)
+				if isForgeMenuOpen() then
+					setOpenStatus("Forge menu open")
+					return true
+				end
+			end
+		end
+
+		setOpenStatus(forgeOpen.walkFallback and "Couldn't open the forge menu, will retry"
+			or "Couldn't open it from here, will retry (turn on Walk To Crucible If Needed to allow a walk)")
 		return false
 	end
 
@@ -3135,6 +3233,7 @@ do
 		task.delay(1.2, function()
 			if not wasOpen and isForgeMenuOpen() then
 				forgeOpen.prompt = prompt
+				rememberPosition(promptPosition(prompt))
 			end
 		end)
 	end)
@@ -3175,6 +3274,15 @@ do
 				forgeOpen.lastTry = 0
 				task.spawn(openLoop)
 			end
+		end,
+	})
+
+	ForgeTab:CreateToggle({
+		Name = "Walk To Crucible If Needed",
+		CurrentValue = false,
+		Flag = "AutoForge_OpenWalk",
+		Callback = function(v)
+			forgeOpen.walkFallback = v and true or false
 		end,
 	})
 
