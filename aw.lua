@@ -2955,357 +2955,6 @@ end
 
 -- AUTO POTIONS
 
--- AUTO OPEN FORGE MENU
--- Researched flow (bloxinformer / nerdschalk guides): you stand at the Forge (centre of Stonewake's Cross) and
--- interact with the crucible. That opens the forging menu, where you pick ores (and Weapon or Armor), press
--- Forge, and the Melt, Pour and Hammer minigames follow.
--- This opens that menu from wherever you are, without moving you:
---   1. it finds the crucible's ProximityPrompt (by name, or the one you used last time) and fires it with its
---      range limits lifted on your side only, then puts the prompt's settings back;
---   2. if that doesn't open it, it tries the game's own Open...Forge style functions on its Knit controllers;
---   3. only if "Walk To Crucible If Needed" is on, and the first two fail, does it walk to the crucible.
--- It only acts when the menu isn't open, no forge is running, and no farm or potion drink is in progress.
--- Picking ores and pressing Forge is still up to you.
-do
-	local ProximityPromptService = game:GetService("ProximityPromptService")
-
-	local SAVE_FOLDER = "TheForgeBotFarm"
-	local SAVE_PATH = SAVE_FOLDER .. "/crucible.json"
-
-	local forgeOpen = {
-		enabled = false,
-		running = false,
-		retry = 6,           -- seconds between attempts
-		walkFallback = false,
-		prompt = nil,        -- the crucible's ProximityPrompt (found by name, or learned)
-		pos = nil,           -- where the crucible is, remembered so it can be streamed in from far away
-		lastTry = 0,
-	}
-
-	-- the crucible's position is remembered between sessions
-	pcall(function()
-		if type(isfile) == "function" and type(readfile) == "function" and isfile(SAVE_PATH) then
-			local data = HttpService:JSONDecode(readfile(SAVE_PATH))
-			if type(data) == "table" and tonumber(data.x) and tonumber(data.y) and tonumber(data.z) then
-				forgeOpen.pos = Vector3.new(data.x, data.y, data.z)
-			end
-		end
-	end)
-
-	local function rememberPosition(pos)
-		if not pos then return end
-		forgeOpen.pos = pos
-		pcall(function()
-			if type(writefile) ~= "function" then return end
-			if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(SAVE_FOLDER) then
-				makefolder(SAVE_FOLDER)
-			end
-			writefile(SAVE_PATH, HttpService:JSONEncode({ x = pos.X, y = pos.Y, z = pos.Z }))
-		end)
-	end
-
-	local ForgeOpenStatus = ForgeTab:CreateParagraph({ Title = "Forge Menu", Content = "Idle" })
-	local lastOpenStatus
-	local function setOpenStatus(text)
-		if text == lastOpenStatus then return end
-		lastOpenStatus = text
-		pcall(function()
-			ForgeOpenStatus:Set({ Title = "Forge Menu", Content = text })
-		end)
-	end
-
-	-- a gui element only counts if it and everything above it is actually showing
-	local function guiShown(inst)
-		local node = inst
-		while node and node ~= game do
-			if node:IsA("GuiObject") and not node.Visible then return false end
-			if node:IsA("ScreenGui") and not node.Enabled then return false end
-			node = node.Parent
-		end
-		return true
-	end
-
-	local function playerGui()
-		return LocalPlayer:FindFirstChildOfClass("PlayerGui")
-	end
-
-	-- the "Select Ores" screen of the forging menu is up
-	local function isForgeMenuOpen()
-		local pg = playerGui()
-		if not pg then return false end
-		for _, d in ipairs(pg:GetDescendants()) do
-			if d:IsA("TextLabel") or d:IsA("TextButton") then
-				local t = d.Text
-				if t ~= "" and string.lower(t):find("select ore", 1, true) and guiShown(d) then
-					return true
-				end
-			end
-		end
-		return false
-	end
-
-	-- Melt / Pour / Hammer is on screen: a forge is already running
-	local function isForgingNow()
-		local pg = playerGui()
-		local forgeGui = pg and pg:FindFirstChild("Forge")
-		if not forgeGui then return false end
-		for _, name in ipairs({ "MeltMinigame", "PourMinigame", "HammerMinigame" }) do
-			local ui = forgeGui:FindFirstChild(name, true)
-			if ui and guiShown(ui) then return true end
-		end
-		return false
-	end
-
-	local function promptPosition(prompt)
-		local parent = prompt.Parent
-		if not parent then return nil end
-		if parent:IsA("BasePart") then return parent.Position end
-		if parent:IsA("Attachment") then return parent.WorldPosition end
-		if parent:IsA("Model") then return parent:GetPivot().Position end
-		local part = parent:FindFirstAncestorWhichIsA("BasePart")
-		return part and part.Position or nil
-	end
-
-	local GOOD_WORDS = { { "crucible", 6 }, { "forge", 3 }, { "smelt", 3 }, { "furnace", 3 } }
-	local BAD_WORDS = { "anvil", "potion", "rune", "sell", "shop", "merchant", "quest", "enhance", "upgrade" }
-
-	-- lower-case text describing a prompt: its own texts plus the names of what it sits on
-	local function describePrompt(prompt)
-		local parts = { prompt.ObjectText, prompt.ActionText, prompt.Name }
-		local node = prompt.Parent
-		for _ = 1, 4 do
-			if not node or node == workspace then break end
-			table.insert(parts, node.Name)
-			node = node.Parent
-		end
-		return string.lower(table.concat(parts, " "))
-	end
-
-	local function findCruciblePrompt()
-		local hrp = getHumanoidRootPart()
-		local best, bestScore, bestDist
-		for _, d in ipairs(workspace:GetDescendants()) do
-			if d:IsA("ProximityPrompt") then
-				local text = describePrompt(d)
-				local score = 0
-				for _, word in ipairs(GOOD_WORDS) do
-					if text:find(word[1], 1, true) then score = score + word[2] end
-				end
-				for _, word in ipairs(BAD_WORDS) do
-					if text:find(word, 1, true) then score = score - 10 end
-				end
-				if score > 0 then
-					local pos = promptPosition(d)
-					local dist = (hrp and pos) and (hrp.Position - pos).Magnitude or math.huge
-					if not best or score > bestScore or (score == bestScore and dist < bestDist) then
-						best, bestScore, bestDist = d, score, dist
-					end
-				end
-			end
-		end
-		return best
-	end
-
-	local function triggerPrompt(prompt)
-		if type(fireproximityprompt) == "function" then
-			if pcall(fireproximityprompt, prompt) then return true end
-		end
-		-- no executor helper: hold the prompt the way a player would
-		local ok = pcall(function()
-			prompt:InputHoldBegin()
-			task.wait((prompt.HoldDuration or 0) + 0.1)
-			prompt:InputHoldEnd()
-		end)
-		return ok
-	end
-
-	-- fire the prompt from where you stand: lift its range / line-of-sight / hold limits on this client only,
-	-- fire it, then put every setting back
-	local function fireFromHere(prompt)
-		local lifted = { MaxActivationDistance = 100000, RequiresLineOfSight = false, HoldDuration = 0, Enabled = true }
-		local original = {}
-		for name, value in pairs(lifted) do
-			pcall(function()
-				original[name] = prompt[name]
-				prompt[name] = value
-			end)
-		end
-		local fired = triggerPrompt(prompt)
-		task.wait(1.2)
-		for name, value in pairs(original) do
-			pcall(function() prompt[name] = value end)
-		end
-		return fired
-	end
-
-	-- the game's own way in, if its Knit controllers expose one (something like OpenForge / OpenCrucibleMenu)
-	local function tryControllerOpen()
-		local ok, knit = pcall(function()
-			return require(ReplicatedStorage.Shared.Packages.Knit)
-		end)
-		if not (ok and type(knit) == "table" and type(knit.GetController) == "function") then return false end
-		for _, controllerName in ipairs({ "ForgeController", "UIController" }) do
-			local okc, controller = pcall(knit.GetController, controllerName)
-			if okc and type(controller) == "table" then
-				for key, value in pairs(controller) do
-					if type(key) == "string" and type(value) == "function" then
-						local lower = string.lower(key)
-						if lower:find("open", 1, true) and (lower:find("forge", 1, true)
-							or lower:find("crucible", 1, true) or lower:find("smelt", 1, true)) then
-							pcall(value, controller)
-							task.wait(0.8)
-							if isForgeMenuOpen() then return true end
-						end
-					end
-				end
-			end
-		end
-		return false
-	end
-
-	-- the crucible's prompt, streamed in first if the world around it isn't loaded where you are
-	local function locatePrompt()
-		local prompt = forgeOpen.prompt
-		if prompt and prompt.Parent then return prompt end
-		prompt = findCruciblePrompt()
-		if not prompt and forgeOpen.pos then
-			setOpenStatus("Loading the area around the crucible...")
-			pcall(function() LocalPlayer:RequestStreamAroundAsync(forgeOpen.pos, 5) end)
-			prompt = findCruciblePrompt()
-		end
-		forgeOpen.prompt = prompt
-		if prompt then rememberPosition(promptPosition(prompt)) end
-		return prompt
-	end
-
-	local function openForgeMenu()
-		local prompt = locatePrompt()
-		if not prompt then
-			setOpenStatus("Can't find the crucible from here. Open the forge menu yourself once, near it, and it will be remembered.")
-			return false
-		end
-
-		-- 1. from where you stand
-		setOpenStatus("Opening the forge menu...")
-		fireFromHere(prompt)
-		if isForgeMenuOpen() then
-			setOpenStatus("Forge menu open")
-			return true
-		end
-
-		-- 2. the game's own open function
-		if tryControllerOpen() then
-			setOpenStatus("Forge menu open")
-			return true
-		end
-
-		-- 3. walking up to it, only if allowed
-		if forgeOpen.walkFallback then
-			local pos = promptPosition(prompt)
-			local hrp = getHumanoidRootPart()
-			if pos and hrp then
-				setOpenStatus("Opening from here didn't work, walking to the crucible...")
-				local reach = tonumber(prompt.MaxActivationDistance) or 10
-				local away = Vector3.new(hrp.Position.X - pos.X, 0, hrp.Position.Z - pos.Z)
-				if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
-				local stand = pos + away.Unit * math.min(4, reach * 0.5) + Vector3.new(0, 2, 0)
-				pcall(function()
-					tweenToPosition(stand, oreFarm.tweenSpeed)
-				end)
-				triggerPrompt(prompt)
-				task.wait(1.2)
-				if isForgeMenuOpen() then
-					setOpenStatus("Forge menu open")
-					return true
-				end
-			end
-		end
-
-		setOpenStatus(forgeOpen.walkFallback and "Couldn't open the forge menu, will retry"
-			or "Couldn't open it from here, will retry (turn on Walk To Crucible If Needed to allow a walk)")
-		return false
-	end
-
-	-- learn from the player: if they use a prompt and the menu opens, that prompt is the crucible
-	local learnConn = ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
-		if player ~= LocalPlayer or prompt == forgeOpen.prompt then return end
-		local wasOpen = isForgeMenuOpen()
-		task.delay(1.2, function()
-			if not wasOpen and isForgeMenuOpen() then
-				forgeOpen.prompt = prompt
-				rememberPosition(promptPosition(prompt))
-			end
-		end)
-	end)
-	onUnload(function()
-		forgeOpen.enabled = false
-		learnConn:Disconnect()
-	end)
-
-	local function openLoop()
-		if forgeOpen.running then return end
-		forgeOpen.running = true
-		while forgeOpen.enabled and not unloadState.unloaded do
-			if oreFarm.enabled or mobFarm.enabled or killAura.engaged or potionState.drinking then
-				setOpenStatus("Waiting: a farm is running")
-			elseif isForgingNow() then
-				setOpenStatus("Forging in progress")
-			elseif isForgeMenuOpen() then
-				setOpenStatus("Forge menu open")
-			elseif tick() - forgeOpen.lastTry >= forgeOpen.retry then
-				forgeOpen.lastTry = tick()
-				openForgeMenu()
-			end
-			task.wait(0.5)
-		end
-		forgeOpen.running = false
-		setOpenStatus("Idle")
-	end
-
-	ForgeTab:CreateSection("Forge Menu")
-
-	ForgeTab:CreateToggle({
-		Name = "Auto Open Forge Menu",
-		CurrentValue = false,
-		Flag = "AutoForge_OpenMenu",
-		Callback = function(v)
-			forgeOpen.enabled = v and true or false
-			if forgeOpen.enabled then
-				forgeOpen.lastTry = 0
-				task.spawn(openLoop)
-			end
-		end,
-	})
-
-	ForgeTab:CreateToggle({
-		Name = "Walk To Crucible If Needed",
-		CurrentValue = false,
-		Flag = "AutoForge_OpenWalk",
-		Callback = function(v)
-			forgeOpen.walkFallback = v and true or false
-		end,
-	})
-
-	ForgeTab:CreateSlider({
-		Name = "Retry Opening Every (s)",
-		Range = { 3, 30 },
-		Increment = 1,
-		Suffix = "s",
-		CurrentValue = forgeOpen.retry,
-		Flag = "AutoForge_OpenRetry",
-		Callback = function(v)
-			forgeOpen.retry = v
-		end,
-	})
-
-	ForgeTab:CreateButton({
-		Name = "Open Forge Menu Now",
-		Callback = function()
-			task.spawn(openForgeMenu)
-		end,
-	})
-end
-
 local AutoTab = Window:CreateTab("Auto", 4483362458)
 local AutoPotSection = AutoTab:CreateSection("auto use poitions")
 
@@ -3974,6 +3623,292 @@ AutoSellTab:CreateSlider({
 		autoSell.interval = v
 	end,
 })
+
+-- OPEN EQUIPMENT SELLER
+-- Weapons and armor are bought by Marbles (Stonewake's Cross, south of the Forge) and by Wo (Forgotten Kingdom
+-- and Frostspire Expanse). That is a different NPC from the ore buyer Greedy Cey that Auto Sell above talks
+-- to, and it needs its dialogue/shop window open so you can pick the gear to sell.
+-- This opens that window from wherever you are, without moving you: it finds the NPC's ProximityPrompt, lifts
+-- its range limits on your side only, fires it, and puts the prompt's settings back. Walking to the NPC is
+-- only done if "Walk To NPC If Needed" is on and opening from here didn't work.
+do
+	local SAVE_FOLDER = "TheForgeBotFarm"
+	local SAVE_PATH = SAVE_FOLDER .. "/equipment_sellers.json"
+
+	local seller = {
+		choice = "Any (nearest)",
+		walkFallback = false,
+		busy = false,
+		pos = {}, -- [npcName] = where its prompt was last seen, so the area can be streamed in from far away
+	}
+
+	local NPC_NAMES = { "Marbles", "Wo" }
+
+	-- remembered positions, kept between sessions
+	pcall(function()
+		if type(isfile) == "function" and type(readfile) == "function" and isfile(SAVE_PATH) then
+			local data = HttpService:JSONDecode(readfile(SAVE_PATH))
+			if type(data) == "table" then
+				for _, name in ipairs(NPC_NAMES) do
+					local v = data[name]
+					if type(v) == "table" and tonumber(v.x) and tonumber(v.y) and tonumber(v.z) then
+						seller.pos[name] = Vector3.new(v.x, v.y, v.z)
+					end
+				end
+			end
+		end
+	end)
+
+	local function savePositions()
+		pcall(function()
+			if type(writefile) ~= "function" then return end
+			if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(SAVE_FOLDER) then
+				makefolder(SAVE_FOLDER)
+			end
+			local data = {}
+			for name, pos in pairs(seller.pos) do
+				data[name] = { x = pos.X, y = pos.Y, z = pos.Z }
+			end
+			writefile(SAVE_PATH, HttpService:JSONEncode(data))
+		end)
+	end
+
+	local SellerStatus = AutoSellTab:CreateParagraph({ Title = "Equipment Seller", Content = "Idle" })
+	local lastSellerStatus
+	local function setSellerStatus(text)
+		if text == lastSellerStatus then return end
+		lastSellerStatus = text
+		pcall(function()
+			SellerStatus:Set({ Title = "Equipment Seller", Content = text })
+		end)
+	end
+
+	local function guiShown(inst)
+		local node = inst
+		while node and node ~= game do
+			if node:IsA("GuiObject") and not node.Visible then return false end
+			if node:IsA("ScreenGui") and not node.Enabled then return false end
+			node = node.Parent
+		end
+		return true
+	end
+
+	-- how much text is on screen: opening a dialogue or shop window adds a lot of it at once
+	local function shownTextCount()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if not pg then return 0 end
+		local count = 0
+		for _, d in ipairs(pg:GetDescendants()) do
+			if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" and guiShown(d) then
+				count = count + 1
+			end
+		end
+		return count
+	end
+
+	local function promptPosition(prompt)
+		local parent = prompt.Parent
+		if not parent then return nil end
+		if parent:IsA("BasePart") then return parent.Position end
+		if parent:IsA("Attachment") then return parent.WorldPosition end
+		if parent:IsA("Model") then return parent:GetPivot().Position end
+		local part = parent:FindFirstAncestorWhichIsA("BasePart")
+		return part and part.Position or nil
+	end
+
+	-- lower-case text describing a prompt: its own texts plus the names of what it sits on
+	local function describePrompt(prompt)
+		local parts = { prompt.ObjectText, prompt.ActionText, prompt.Name }
+		local node = prompt.Parent
+		for _ = 1, 4 do
+			if not node or node == workspace then break end
+			table.insert(parts, node.Name)
+			node = node.Parent
+		end
+		return string.lower(table.concat(parts, " "))
+	end
+
+	-- which seller NPC a prompt belongs to ("Wo" is short, so it must be a word of its own)
+	local function npcOf(text)
+		if text:find("marbles", 1, true) then return "Marbles" end
+		if text:find("%f[%a]wo%f[%A]") or text:find("woshop", 1, true) or text:find("wo's", 1, true) then
+			return "Wo"
+		end
+		return nil
+	end
+
+	local function wantedNames()
+		if seller.choice == "Marbles" or seller.choice == "Wo" then return { seller.choice } end
+		return NPC_NAMES
+	end
+
+	-- nearest matching prompt, with the NPC it belongs to
+	local function findSellerPrompt()
+		local wanted = {}
+		for _, name in ipairs(wantedNames()) do wanted[name] = true end
+		local hrp = getHumanoidRootPart()
+		local best, bestName, bestDist
+		for _, d in ipairs(workspace:GetDescendants()) do
+			if d:IsA("ProximityPrompt") then
+				local name = npcOf(describePrompt(d))
+				if name and wanted[name] then
+					local pos = promptPosition(d)
+					local dist = (hrp and pos) and (hrp.Position - pos).Magnitude or math.huge
+					if not best or dist < bestDist then
+						best, bestName, bestDist = d, name, dist
+					end
+				end
+			end
+		end
+		return best, bestName
+	end
+
+	local function locatePrompt()
+		local prompt, name = findSellerPrompt()
+		if not prompt then
+			-- not loaded where you are: stream in the area around a remembered NPC and look again
+			for _, npc in ipairs(wantedNames()) do
+				local pos = seller.pos[npc]
+				if pos then
+					setSellerStatus("Loading the area around " .. npc .. "...")
+					pcall(function() LocalPlayer:RequestStreamAroundAsync(pos, 5) end)
+					prompt, name = findSellerPrompt()
+					if prompt then break end
+				end
+			end
+		end
+		if prompt then
+			local pos = promptPosition(prompt)
+			if pos and (not seller.pos[name] or (seller.pos[name] - pos).Magnitude > 5) then
+				seller.pos[name] = pos
+				savePositions()
+			end
+		end
+		return prompt, name
+	end
+
+	local function triggerPrompt(prompt)
+		if type(fireproximityprompt) == "function" then
+			if pcall(fireproximityprompt, prompt) then return true end
+		end
+		-- no executor helper: hold the prompt the way a player would
+		return pcall(function()
+			prompt:InputHoldBegin()
+			task.wait((prompt.HoldDuration or 0) + 0.1)
+			prompt:InputHoldEnd()
+		end)
+	end
+
+	-- fire from where you stand: lift the prompt's range / line-of-sight / hold limits on this client only,
+	-- fire it, then put every setting back
+	local function fireFromHere(prompt)
+		local lifted = { MaxActivationDistance = 100000, RequiresLineOfSight = false, HoldDuration = 0, Enabled = true }
+		local original = {}
+		for key, value in pairs(lifted) do
+			pcall(function()
+				original[key] = prompt[key]
+				prompt[key] = value
+			end)
+		end
+		local fired = triggerPrompt(prompt)
+		task.wait(1.2)
+		for key, value in pairs(original) do
+			pcall(function() prompt[key] = value end)
+		end
+		return fired
+	end
+
+	local function openEquipmentSeller()
+		if seller.busy then return end
+		seller.busy = true
+		pcall(function()
+			setSellerStatus("Looking for the equipment seller...")
+			local prompt, name = locatePrompt()
+			if not prompt then
+				setSellerStatus("Can't find Marbles or Wo from here. Stand near one of them once and it will be remembered.")
+				return
+			end
+
+			-- 1. from where you stand
+			local before = shownTextCount()
+			setSellerStatus("Opening " .. name .. "...")
+			fireFromHere(prompt)
+			if shownTextCount() - before >= 3 then
+				setSellerStatus(name .. " opened")
+				return
+			end
+
+			-- 2. walking up to it, only if allowed
+			if seller.walkFallback then
+				local pos = promptPosition(prompt)
+				local hrp = getHumanoidRootPart()
+				if pos and hrp then
+					setSellerStatus("Opening from here didn't work, walking to " .. name .. "...")
+					local reach = tonumber(prompt.MaxActivationDistance) or 10
+					local away = Vector3.new(hrp.Position.X - pos.X, 0, hrp.Position.Z - pos.Z)
+					if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
+					local stand = pos + away.Unit * math.min(4, reach * 0.5) + Vector3.new(0, 2, 0)
+					pcall(function()
+						tweenToPosition(stand, oreFarm.tweenSpeed)
+					end)
+					before = shownTextCount()
+					triggerPrompt(prompt)
+					task.wait(1.2)
+					if shownTextCount() - before >= 3 then
+						setSellerStatus(name .. " opened")
+						return
+					end
+				end
+			end
+
+			setSellerStatus(seller.walkFallback and ("Couldn't open " .. name .. "'s window")
+				or ("Couldn't open " .. name .. " from here (turn on Walk To NPC If Needed to allow a walk)"))
+		end)
+		seller.busy = false
+	end
+
+	AutoSellTab:CreateSection("Equipment Seller (Marbles / Wo)")
+
+	AutoSellTab:CreateDropdown({
+		Name = "Equipment Seller NPC",
+		Options = { "Any (nearest)", "Marbles", "Wo" },
+		CurrentOption = { "Any (nearest)" },
+		MultipleOptions = false,
+		Flag = "AutoSell_SellerNPC",
+		Callback = function(opts)
+			local choice = type(opts) == "table" and opts[1] or opts
+			if choice == "Any (nearest)" or choice == "Marbles" or choice == "Wo" then
+				seller.choice = choice
+			end
+		end,
+	})
+
+	AutoSellTab:CreateButton({
+		Name = "Open Equipment Seller",
+		Callback = function()
+			task.spawn(openEquipmentSeller)
+		end,
+	})
+
+	AutoSellTab:CreateKeybind({
+		Name = "Open Equipment Seller Key",
+		CurrentKeybind = "J",
+		HoldToInteract = false,
+		Flag = "AutoSell_SellerKey",
+		Callback = function()
+			task.spawn(openEquipmentSeller)
+		end,
+	})
+
+	AutoSellTab:CreateToggle({
+		Name = "Walk To NPC If Needed",
+		CurrentValue = false,
+		Flag = "AutoSell_SellerWalk",
+		Callback = function(v)
+			seller.walkFallback = v and true or false
+		end,
+	})
+end
 
 local SettingsTab = Window:CreateTab("Settings", 4483362458)
 
