@@ -91,11 +91,6 @@ local killAura = {
 	lastEngaged = 0, -- tick() of the last aura swing
 	ignore = {},     -- [model] = tick() until which a stuck/unkillable target is skipped
 	range = 15,
-	walkToTarget = false, -- walk toward the target until it is within stopDistance
-	stopDistance = 4,     -- studs from the target where walking stops
-	walking = false,      -- true while the aura is walking toward a target
-	casting = false,      -- true while a skill is being cast (walking waits)
-	walkRetryAt = 0,      -- tick() before which a failed walk is not tried again
 }
 
 local MovementSection = MainFarmTab:CreateSection("Movement Settings")
@@ -800,7 +795,7 @@ local function setKey(key, down)
 end
 
 local function steerStep()
-	if killAura.engaged and not killAura.walking then
+	if killAura.engaged then
 		-- fighting: stand still (no WASD, no sprint) until the aura hands back
 		for _, k in ipairs(MOVE_KEYS) do
 			setKey(k, false)
@@ -2085,91 +2080,6 @@ local function getAuraTarget()
 	return best
 end
 
--- Walking toward the aura's target: the aura keeps swinging as before, and with "Walk To Target" on it
--- also walks the character in until the target is within the stop distance. With the movement free it
--- pathfinds there (sprinting); if another walk owns movement, or no path exists, it steers straight at it.
-local function auraFlatDistance(a, b)
-	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
-end
-
-local function auraInReach(target)
-	local hrp = getHumanoidRootPart()
-	if not (hrp and target.hrp and target.hrp.Parent) then return false end
-	return auraFlatDistance(hrp.Position, target.hrp.Position) <= (tonumber(killAura.stopDistance) or 4) + 1
-end
-
-local function auraApproachPoint(target, fromPos)
-	local mobPos = target.hrp.Position
-	local away = Vector3.new(fromPos.X - mobPos.X, 0, fromPos.Z - mobPos.Z)
-	if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
-	local stand = mobPos + away.Unit * (tonumber(killAura.stopDistance) or 4)
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { getCharacter(), target.model }
-	local hit = workspace:Raycast(stand + Vector3.new(0, 20, 0), Vector3.new(0, -60, 0), params)
-	return hit and hit.Position or stand
-end
-
-local function walkTowardAuraTarget(target)
-	local function active()
-		return killAura.enabled and killAura.walkToTarget and not killAura.casting and not mobFarm.enabled
-	end
-	killAura.walking = true
-	local savedSteer = steerTarget
-	local ownsMovement = not movementBusy
-	if ownsMovement then
-		movementBusy = true
-		sprintOn()
-	end
-	local reached = false
-
-	pcall(function()
-		local startPos = target.hrp.Position
-		local deadline = tick() + 15
-
-		if ownsMovement then
-			local fromPos = getHumanoidRootPart().Position
-			local path = computePath(fromPos, auraApproachPoint(target, fromPos))
-			if path then
-				followPath(path, deadline, nil, {
-					isActive = active,
-					pauseOnAura = false,
-					shouldAbort = function()
-						return isAuraTargetDead(target.model) or auraInReach(target)
-							or (target.hrp.Position - startPos).Magnitude > 8
-					end,
-				})
-			end
-		end
-
-		-- no path, or the path was cut short because the mob moved: steer straight at it
-		local lastPos, lastCheck = getHumanoidRootPart().Position, tick()
-		while active() and tick() < deadline and target.hrp.Parent and not isAuraTargetDead(target.model) do
-			if auraInReach(target) then break end
-			steerTarget = target.hrp.Position
-			if tick() - lastCheck > 0.75 then
-				local pos = getHumanoidRootPart().Position
-				if (pos - lastPos).Magnitude < 1.5 then break end -- not making progress
-				lastPos = pos
-				lastCheck = tick()
-			end
-			RunService.Heartbeat:Wait()
-		end
-		reached = auraInReach(target)
-	end)
-
-	steerTarget = savedSteer
-	if ownsMovement then
-		sprintOff()
-		clearPathLine()
-		movementBusy = false
-	end
-	killAura.walking = false
-	if not reached then
-		killAura.walkRetryAt = tick() + 1
-	end
-end
-
 local function runKillAura()
 	if killAura.running then return end
 	killAura.running = true
@@ -2207,15 +2117,9 @@ local function runKillAura()
 				pcall(function()
 					hrp.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(tp.X, hrp.Position.Y, tp.Z))
 				end)
-				if killAura.walkToTarget and not killAura.walking and not killAura.casting
-					and tick() >= killAura.walkRetryAt and not auraInReach(target) then
-					task.spawn(walkTowardAuraTarget, target)
-				end
 				local skill = nextReadySkill()
 				if skill then
-					killAura.casting = true
-					pcall(castAuraSkill, skill, target)
-					killAura.casting = false
+					castAuraSkill(skill, target)
 				else
 					attackMob(target)
 				end
@@ -2266,27 +2170,6 @@ MainFarmTab:CreateSlider({
 	Flag = "Forge_KillAuraRange",
 	Callback = function(value)
 		killAura.range = value
-	end,
-})
-
-MainFarmTab:CreateToggle({
-	Name = "Kill Aura Walk To Target",
-	CurrentValue = false,
-	Flag = "Forge_KillAuraWalk",
-	Callback = function(v)
-		killAura.walkToTarget = v and true or false
-	end,
-})
-
-MainFarmTab:CreateSlider({
-	Name = "Kill Aura Stop Distance",
-	Range = { 1, 15 },
-	Increment = 1,
-	Suffix = " studs",
-	CurrentValue = killAura.stopDistance,
-	Flag = "Forge_KillAuraStop",
-	Callback = function(value)
-		killAura.stopDistance = value
 	end,
 })
 
@@ -3071,6 +2954,249 @@ do
 end
 
 -- AUTO POTIONS
+
+-- AUTO OPEN FORGE MENU
+-- Researched flow (bloxinformer / nerdschalk guides): you stand at the Forge (centre of Stonewake's Cross) and
+-- interact with the crucible. That opens the forging menu, where you pick ores (and Weapon or Armor), press
+-- Forge, and the Melt, Pour and Hammer minigames follow.
+-- This finds the crucible's ProximityPrompt, walks up to it and fires it, whenever the menu isn't already open
+-- and no forge is running. It looks for prompts named like crucible / forge / smelt / furnace, and it also
+-- learns: if you open the menu yourself once, the prompt you used is remembered and used from then on.
+-- Picking ores and pressing Forge is still up to you.
+do
+	local ProximityPromptService = game:GetService("ProximityPromptService")
+
+	local forgeOpen = {
+		enabled = false,
+		running = false,
+		retry = 6,       -- seconds between attempts
+		prompt = nil,    -- the crucible's ProximityPrompt (found by name, or learned)
+		lastTry = 0,
+	}
+
+	local ForgeOpenStatus = ForgeTab:CreateParagraph({ Title = "Forge Menu", Content = "Idle" })
+	local lastOpenStatus
+	local function setOpenStatus(text)
+		if text == lastOpenStatus then return end
+		lastOpenStatus = text
+		pcall(function()
+			ForgeOpenStatus:Set({ Title = "Forge Menu", Content = text })
+		end)
+	end
+
+	-- a gui element only counts if it and everything above it is actually showing
+	local function guiShown(inst)
+		local node = inst
+		while node and node ~= game do
+			if node:IsA("GuiObject") and not node.Visible then return false end
+			if node:IsA("ScreenGui") and not node.Enabled then return false end
+			node = node.Parent
+		end
+		return true
+	end
+
+	local function playerGui()
+		return LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+
+	-- the "Select Ores" screen of the forging menu is up
+	local function isForgeMenuOpen()
+		local pg = playerGui()
+		if not pg then return false end
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("TextLabel") or d:IsA("TextButton") then
+				local t = d.Text
+				if t ~= "" and string.lower(t):find("select ore", 1, true) and guiShown(d) then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	-- Melt / Pour / Hammer is on screen: a forge is already running
+	local function isForgingNow()
+		local pg = playerGui()
+		local forgeGui = pg and pg:FindFirstChild("Forge")
+		if not forgeGui then return false end
+		for _, name in ipairs({ "MeltMinigame", "PourMinigame", "HammerMinigame" }) do
+			local ui = forgeGui:FindFirstChild(name, true)
+			if ui and guiShown(ui) then return true end
+		end
+		return false
+	end
+
+	local function promptPosition(prompt)
+		local parent = prompt.Parent
+		if not parent then return nil end
+		if parent:IsA("BasePart") then return parent.Position end
+		if parent:IsA("Attachment") then return parent.WorldPosition end
+		if parent:IsA("Model") then return parent:GetPivot().Position end
+		local part = parent:FindFirstAncestorWhichIsA("BasePart")
+		return part and part.Position or nil
+	end
+
+	local GOOD_WORDS = { { "crucible", 6 }, { "forge", 3 }, { "smelt", 3 }, { "furnace", 3 } }
+	local BAD_WORDS = { "anvil", "potion", "rune", "sell", "shop", "merchant", "quest", "enhance", "upgrade" }
+
+	-- lower-case text describing a prompt: its own texts plus the names of what it sits on
+	local function describePrompt(prompt)
+		local parts = { prompt.ObjectText, prompt.ActionText, prompt.Name }
+		local node = prompt.Parent
+		for _ = 1, 4 do
+			if not node or node == workspace then break end
+			table.insert(parts, node.Name)
+			node = node.Parent
+		end
+		return string.lower(table.concat(parts, " "))
+	end
+
+	local function findCruciblePrompt()
+		local hrp = getHumanoidRootPart()
+		local best, bestScore, bestDist
+		for _, d in ipairs(workspace:GetDescendants()) do
+			if d:IsA("ProximityPrompt") and d.Enabled then
+				local text = describePrompt(d)
+				local score = 0
+				for _, word in ipairs(GOOD_WORDS) do
+					if text:find(word[1], 1, true) then score = score + word[2] end
+				end
+				for _, word in ipairs(BAD_WORDS) do
+					if text:find(word, 1, true) then score = score - 10 end
+				end
+				if score > 0 then
+					local pos = promptPosition(d)
+					local dist = (hrp and pos) and (hrp.Position - pos).Magnitude or math.huge
+					if not best or score > bestScore or (score == bestScore and dist < bestDist) then
+						best, bestScore, bestDist = d, score, dist
+					end
+				end
+			end
+		end
+		return best
+	end
+
+	local function triggerPrompt(prompt)
+		if type(fireproximityprompt) == "function" then
+			if pcall(fireproximityprompt, prompt) then return true end
+		end
+		-- no executor helper: hold the prompt the way a player would
+		local ok = pcall(function()
+			prompt:InputHoldBegin()
+			task.wait((prompt.HoldDuration or 0) + 0.1)
+			prompt:InputHoldEnd()
+		end)
+		return ok
+	end
+
+	local function openForgeMenu()
+		local prompt = forgeOpen.prompt
+		if not (prompt and prompt.Parent) then
+			setOpenStatus("Looking for the crucible...")
+			prompt = findCruciblePrompt()
+			forgeOpen.prompt = prompt
+		end
+		if not prompt then
+			setOpenStatus("Can't find the crucible's prompt. Open the forge menu yourself once and it will be remembered.")
+			return false
+		end
+
+		local pos = promptPosition(prompt)
+		local hrp = getHumanoidRootPart()
+		if not (pos and hrp) then return false end
+
+		-- walk (tween) up next to it if we're out of range
+		local reach = tonumber(prompt.MaxActivationDistance) or 10
+		if (hrp.Position - pos).Magnitude > reach - 1 then
+			setOpenStatus("Going to the crucible...")
+			local away = Vector3.new(hrp.Position.X - pos.X, 0, hrp.Position.Z - pos.Z)
+			if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
+			local stand = pos + away.Unit * math.min(4, reach * 0.5) + Vector3.new(0, 2, 0)
+			pcall(function()
+				tweenToPosition(stand, oreFarm.tweenSpeed)
+			end)
+		end
+
+		setOpenStatus("Opening the forge menu...")
+		local fired = triggerPrompt(prompt)
+		task.wait(1.2)
+		if isForgeMenuOpen() then
+			setOpenStatus("Forge menu open")
+			return true
+		end
+		setOpenStatus(fired and "Used the crucible but the menu didn't open, will retry" or "Couldn't use the crucible, will retry")
+		return false
+	end
+
+	-- learn from the player: if they use a prompt and the menu opens, that prompt is the crucible
+	local learnConn = ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
+		if player ~= LocalPlayer or prompt == forgeOpen.prompt then return end
+		local wasOpen = isForgeMenuOpen()
+		task.delay(1.2, function()
+			if not wasOpen and isForgeMenuOpen() then
+				forgeOpen.prompt = prompt
+			end
+		end)
+	end)
+	onUnload(function()
+		forgeOpen.enabled = false
+		learnConn:Disconnect()
+	end)
+
+	local function openLoop()
+		if forgeOpen.running then return end
+		forgeOpen.running = true
+		while forgeOpen.enabled and not unloadState.unloaded do
+			if oreFarm.enabled or mobFarm.enabled or killAura.engaged or potionState.drinking then
+				setOpenStatus("Waiting: a farm is running")
+			elseif isForgingNow() then
+				setOpenStatus("Forging in progress")
+			elseif isForgeMenuOpen() then
+				setOpenStatus("Forge menu open")
+			elseif tick() - forgeOpen.lastTry >= forgeOpen.retry then
+				forgeOpen.lastTry = tick()
+				openForgeMenu()
+			end
+			task.wait(0.5)
+		end
+		forgeOpen.running = false
+		setOpenStatus("Idle")
+	end
+
+	ForgeTab:CreateSection("Forge Menu")
+
+	ForgeTab:CreateToggle({
+		Name = "Auto Open Forge Menu",
+		CurrentValue = false,
+		Flag = "AutoForge_OpenMenu",
+		Callback = function(v)
+			forgeOpen.enabled = v and true or false
+			if forgeOpen.enabled then
+				forgeOpen.lastTry = 0
+				task.spawn(openLoop)
+			end
+		end,
+	})
+
+	ForgeTab:CreateSlider({
+		Name = "Retry Opening Every (s)",
+		Range = { 3, 30 },
+		Increment = 1,
+		Suffix = "s",
+		CurrentValue = forgeOpen.retry,
+		Flag = "AutoForge_OpenRetry",
+		Callback = function(v)
+			forgeOpen.retry = v
+		end,
+	})
+
+	ForgeTab:CreateButton({
+		Name = "Open Forge Menu Now",
+		Callback = function()
+			task.spawn(openForgeMenu)
+		end,
+	})
+end
 
 local AutoTab = Window:CreateTab("Auto", 4483362458)
 local AutoPotSection = AutoTab:CreateSection("auto use poitions")
