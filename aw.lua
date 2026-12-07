@@ -1546,6 +1546,8 @@ local mobFarm = {
 	attackInterval = 0.1,
 	safeHealthPercent = 30,
 	mobsESPEnabled = false,
+	attackFrom = "Same Level", -- "Same Level", "Above" or "Below" the mob
+	attackDistance = 6,        -- studs above/below the mob
 }
 
 -- Build mob dropdown options from ReplicatedStorage.Assets.Mobs
@@ -1876,6 +1878,93 @@ local function castAuraSkill(skill, target, isActive)
 	end
 end
 
+-- Where to attack from: on the mob (the original), above it, or below it. Above/Below hold the character at
+-- an offset from the mob every frame (so gravity can't drop it and it follows a moving mob), face it, and turn
+-- collisions off so the character can sit inside the ground below a mob. Everything is put back afterwards.
+local mobHold = { target = nil, conn = nil, collided = {}, lastPos = nil }
+
+local function stopMobHold()
+	mobHold.target = nil
+	if mobHold.conn then
+		mobHold.conn:Disconnect()
+		mobHold.conn = nil
+	end
+	for part in pairs(mobHold.collided) do
+		if part.Parent then part.CanCollide = true end
+	end
+	table.clear(mobHold.collided)
+
+	-- never leave the character under the ground with collisions back on: put it on top of where the mob was
+	local last = mobHold.lastPos
+	mobHold.lastPos = nil
+	if last then
+		pcall(function()
+			local char = LocalPlayer.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				hrp.CFrame = CFrame.new(last + Vector3.new(0, 4, 0))
+				hrp.AssemblyLinearVelocity = Vector3.zero
+			end
+		end)
+	end
+end
+onUnload(stopMobHold)
+
+local function startMobHold(mobInfo)
+	mobHold.target = mobInfo
+	if mobHold.conn then return end
+	mobHold.conn = RunService.Heartbeat:Connect(function()
+		local info = mobHold.target
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if not (info and hrp and info.hrp and info.hrp.Parent) then return end
+
+		local mobPos = info.hrp.Position
+		local distance = tonumber(mobFarm.attackDistance) or 6
+		local offset = mobFarm.attackFrom == "Below" and Vector3.new(0, -distance, 0) or Vector3.new(0, distance, 0)
+		local pos = mobPos + offset
+		mobHold.lastPos = mobPos
+
+		-- look straight at the mob, so a swing aimed forward points at it
+		hrp.CFrame = CFrame.lookAt(pos, mobPos)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then
+				mobHold.collided[part] = true
+				part.CanCollide = false
+			end
+		end
+	end)
+end
+
+MainFarmTab:CreateDropdown({
+	Name = "Mob Attack Position",
+	Options = { "Same Level", "Above", "Below" },
+	CurrentOption = { "Same Level" },
+	MultipleOptions = false,
+	Flag = "Forge_MobAttackFrom",
+	Callback = function(opts)
+		local choice = type(opts) == "table" and opts[1] or opts
+		if choice == "Above" or choice == "Below" or choice == "Same Level" then
+			mobFarm.attackFrom = choice
+		end
+	end,
+})
+
+MainFarmTab:CreateSlider({
+	Name = "Attack Distance Above/Below",
+	Range = { 2, 20 },
+	Increment = 1,
+	Suffix = " studs",
+	CurrentValue = mobFarm.attackDistance,
+	Flag = "Forge_MobAttackDistance",
+	Callback = function(value)
+		mobFarm.attackDistance = value
+	end,
+})
+
 MainFarmTab:CreateToggle({
 	Name = "Auto Farm Mobs",
 	CurrentValue = false,
@@ -1886,6 +1975,7 @@ MainFarmTab:CreateToggle({
 		task.spawn(function()
 			while mobFarm.enabled do
 				if isLowHealthForMobs() then
+					stopMobHold()
 					retreatToSafety()
 					continue
 				end
@@ -1898,15 +1988,26 @@ MainFarmTab:CreateToggle({
 				local selectedSet = listToSet(mobFarm.selectedMobs)
 				local target = getNearestMob(selectedSet)
 				if not target then
+					stopMobHold()
 					wait(0.2)
 					continue
 				end
 				
-				local mobHrp = target.hrp
-				if mobHrp and mobHrp:IsA("BasePart") then
-					pcall(function()
-						tweenToPosition(mobHrp.Position, oreFarm.tweenSpeed)
-					end)
+				local holding = mobFarm.attackFrom == "Above" or mobFarm.attackFrom == "Below"
+				if holding and mobHold.target and mobHold.target.model == target.model then
+					-- already in position above/below this mob: the hold keeps following it
+					mobHold.target = target
+				else
+					stopMobHold()
+					local mobHrp = target.hrp
+					if mobHrp and mobHrp:IsA("BasePart") then
+						pcall(function()
+							tweenToPosition(mobHrp.Position, oreFarm.tweenSpeed)
+						end)
+					end
+					if holding and mobFarm.enabled and not isMobDead(target.model) then
+						startMobHold(target)
+					end
 				end
 				
 				-- Mob might have died while moving; if so, skip attacking and retarget
@@ -1924,6 +2025,7 @@ MainFarmTab:CreateToggle({
 				if interval < 0.02 then interval = 0.02 end
 				wait(interval)
 			end
+			stopMobHold()
 		end)
 	end,
 })
