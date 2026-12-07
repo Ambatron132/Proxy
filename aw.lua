@@ -1546,7 +1546,6 @@ local mobFarm = {
 	attackInterval = 0.1,
 	safeHealthPercent = 30,
 	mobsESPEnabled = false,
-	stopDistance = 4,   -- studs from the mob where the walk ends and the fight starts (melee reach)
 }
 
 -- Build mob dropdown options from ReplicatedStorage.Assets.Mobs
@@ -1604,17 +1603,6 @@ MainFarmTab:CreateSlider({
 	end,
 })
 
-MainFarmTab:CreateSlider({
-	Name = "Mob Approach Distance",
-	Range = { 1, 15 },
-	Increment = 1,
-	Suffix = " studs",
-	CurrentValue = mobFarm.stopDistance,
-	Flag = "Forge_MobStopDistance",
-	Callback = function(value)
-		mobFarm.stopDistance = value
-	end,
-})
 
 
 -- Ensure Weapon is equipped (uses Backpack.Weapon as specified)
@@ -1888,213 +1876,53 @@ local function castAuraSkill(skill, target, isActive)
 	end
 end
 
--- Auto Farm Mobs works like Auto Farm Ores: pick the nearest selected mob inside the scan distance, pathfind
--- to it (sprinting, path line drawn), stop at the approach distance, face it and fight until it dies. Mobs that
--- can't be reached are blacklisted for a while and the next one is picked.
-local function flatDistance(a, b)
-	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
-end
-
-local function isMobGone(model)
-	if not model or not model.Parent then return true end
-	if isMobDead(model) then return true end
-	if model:GetAttribute("Dead") == true then return true end
-	local attrHealth = tonumber(model:GetAttribute("Health"))
-	if attrHealth and attrHealth <= 0 then return true end
-	local hum = model:FindFirstChildOfClass("Humanoid")
-	if hum and (hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead) then return true end
-	return false
-end
-
-local function mobInReach(mobInfo)
-	local hrp = getHumanoidRootPart()
-	if not (hrp and mobInfo.hrp and mobInfo.hrp.Parent) then return false end
-	return flatDistance(hrp.Position, mobInfo.hrp.Position) <= (tonumber(mobFarm.stopDistance) or 4) + 2
-end
-
--- a ground point at the approach distance from the mob, on the side we're coming from
-local function getMobApproachPoint(mobInfo, fromPos)
-	local mobPos = mobInfo.hrp.Position
-	local away = Vector3.new(fromPos.X - mobPos.X, 0, fromPos.Z - mobPos.Z)
-	if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
-	local stand = mobPos + away.Unit * (tonumber(mobFarm.stopDistance) or 4)
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { getCharacter(), mobInfo.model }
-	local hit = workspace:Raycast(stand + Vector3.new(0, 20, 0), Vector3.new(0, -60, 0), params)
-	return hit and hit.Position or stand
-end
-
--- true = we're within reach of the mob, false = unreachable / died / interrupted
-local function walkToMob(mobInfo)
-	-- Same lock the ore farm and tweenToPosition use, so the farms don't fight over movement
-	while movementBusy do
-		RunService.Heartbeat:Wait()
-	end
-	movementBusy = true
-	local reached = false
-	local ok = pcall(function()
-		local deadline = tick() + 30
-		sprintOn()
-		for _ = 1, 6 do
-			if not mobFarm.enabled or not mobInfo.model.Parent or isMobGone(mobInfo.model) or tick() > deadline then break end
-			if mobInReach(mobInfo) then
-				reached = true
-				break
-			end
-			local fromPos = getHumanoidRootPart().Position
-			local path = computePath(fromPos, getMobApproachPoint(mobInfo, fromPos))
-			if not path then
-				path = computePath(fromPos, mobInfo.hrp.Position)
-			end
-			if not path then break end
-			local seenAt = mobInfo.hrp.Position
-			local done = followPath(path, deadline, nil, {
-				isActive = function() return mobFarm.enabled end,
-				pauseOnAura = false,
-				-- stop early when it died, we're already in reach, or it wandered off and the path is stale
-				shouldAbort = function()
-					return isMobGone(mobInfo.model) or mobInReach(mobInfo) or (mobInfo.hrp.Position - seenAt).Magnitude > 8
-				end,
-			})
-			if done or mobInReach(mobInfo) then
-				reached = true
-				break
-			end
-		end
-	end)
-	sprintOff()
-	clearPathLine()
-	movementBusy = false
-	return ok and reached
-end
-
-local function faceMob(mobInfo)
-	local hrp = getHumanoidRootPart()
-	if not (hrp and mobInfo.hrp and mobInfo.hrp.Parent) then return end
-	local to = Vector3.new(mobInfo.hrp.Position.X - hrp.Position.X, 0, mobInfo.hrp.Position.Z - hrp.Position.Z)
-	if to.Magnitude < 0.1 then return end
-	local look = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
-	if look.Magnitude > 0.01 and look.Unit:Dot(to.Unit) > 0.985 then return end
-	hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + to)
-end
-
--- Fights one mob until it dies. Returns "dead", "far" (it got away: walk to it again), "hurt" (health low:
--- retreat) or "stopped". There is no time limit on a fight.
-local function fightMob(mobInfo)
-	while mobFarm.enabled do
-		if isMobGone(mobInfo.model) then return "dead" end
-		if isLowHealthForMobs() then return "hurt" end
-		if not mobInReach(mobInfo) then return "far" end
-		if not ensureWeaponEquipped() then
-			task.wait(0.1)
-		else
-			faceMob(mobInfo)
-			local skill = nextReadySkill()
-			if skill then
-				-- takes the place of a swing: stop swinging, cast, wait for it to play out
-				castAuraSkill(skill, mobInfo, function() return mobFarm.enabled end)
-			else
-				attackMob(mobInfo)
-				local interval = tonumber(mobFarm.attackInterval) or 0.1
-				if interval < 0.02 then interval = 0.02 end
-				task.wait(interval)
-			end
-		end
-	end
-	return "stopped"
-end
-
-local MobFarmStatus = MainFarmTab:CreateParagraph({ Title = "Mob Farm", Content = "Idle" })
-local lastMobStatus
-local function setMobStatus(text)
-	if text == lastMobStatus then return end
-	lastMobStatus = text
-	pcall(function()
-		MobFarmStatus:Set({ Title = "Mob Farm", Content = text })
-	end)
-end
-
 MainFarmTab:CreateToggle({
 	Name = "Auto Farm Mobs",
 	CurrentValue = false,
 	Flag = "Forge_AutoFarmMobs",
 	Callback = function(v)
 		mobFarm.enabled = v and true or false
-		if not mobFarm.enabled then
-			setMobStatus("Idle")
-			return
-		end
+		if not mobFarm.enabled then return end
 		task.spawn(function()
-			local mobBlacklist = {} -- mobs we couldn't reach
-			local blacklistCleanupTimer = tick()
-			local lastBlacklistClear = 0
-
 			while mobFarm.enabled do
-				-- Clean blacklist every 30 seconds (mobs respawn, paths open up)
-				if tick() - blacklistCleanupTimer > 30 then
-					table.clear(mobBlacklist)
-					blacklistCleanupTimer = tick()
-				end
-
 				if isLowHealthForMobs() then
 					retreatToSafety()
 					continue
 				end
-
-				-- Ensure the weapon is equipped
 				local weapon = ensureWeaponEquipped()
 				if not weapon then
-					setMobStatus("No weapon found in your backpack")
-					task.wait(0.1)
+					wait(0.1)
 					continue
 				end
 
-				-- Nearest selected mob inside the scan distance, skipping blacklisted ones
 				local selectedSet = listToSet(mobFarm.selectedMobs)
-				local target = getNearestMob(selectedSet, mobBlacklist, oreFarm.scanDistance)
-				if target and isMobGone(target.model) then
-					-- a corpse that is still sitting in Living: don't walk to it
-					mobBlacklist[target.model] = true
-					continue
-				end
+				local target = getNearestMob(selectedSet)
 				if not target then
-					if #mobFarm.selectedMobs == 0 then
-						setMobStatus("No mob selected, pick one in the Mobs dropdown")
-					else
-						setMobStatus(string.format("Looking for %s within %d studs...",
-							table.concat(mobFarm.selectedMobs, ", "), tonumber(oreFarm.scanDistance) or 0))
-					end
-					-- nothing valid right now: look again next frame, so a mob is picked up the moment it
-					-- appears or comes into the scan distance. Blacklisted mobs get a fresh chance every 2s.
-					if next(mobBlacklist) and tick() - lastBlacklistClear > 2 then
-						table.clear(mobBlacklist)
-						lastBlacklistClear = tick()
-					end
-					RunService.Heartbeat:Wait()
+					wait(0.2)
 					continue
 				end
-
-				-- Walk to it (pathfind + sprint); unreachable mobs get skipped
-				setMobStatus(string.format("Walking to %s (%d studs)", target.mobType or target.model.Name,
-					math.floor((target.hrp.Position - getHumanoidRootPart().Position).Magnitude)))
-				if not walkToMob(target) then
-					if not isMobGone(target.model) then
-						setMobStatus(string.format("Can't reach %s, skipping it", target.mobType or target.model.Name))
-					end
-					mobBlacklist[target.model] = true
-					RunService.Heartbeat:Wait()
+				
+				local mobHrp = target.hrp
+				if mobHrp and mobHrp:IsA("BasePart") then
+					pcall(function()
+						tweenToPosition(mobHrp.Position, oreFarm.tweenSpeed)
+					end)
+				end
+				
+				-- Mob might have died while moving; if so, skip attacking and retarget
+				if isMobDead(target.model) then
 					continue
 				end
-
+				
 				if not mobFarm.enabled then break end
 				if not target.model or not target.model.Parent then
 					continue
 				end
 
-				-- Fight it; "far" and "dead" just loop: walk to it again, or pick the next mob straight away
-				setMobStatus("Fighting " .. (target.mobType or target.model.Name))
-				fightMob(target)
+				attackMob(target)
+				local interval = tonumber(mobFarm.attackInterval) or 0.1
+				if interval < 0.02 then interval = 0.02 end
+				wait(interval)
 			end
 		end)
 	end,
@@ -3026,7 +2854,7 @@ local autoPotions = {
 	running = false,
 	selected = {},
 	defaultDuration = 300, -- seconds a potion is assumed to last when the game doesn't say
-	drinkWait = 6,       -- seconds to wait for the drink when no drink animation can be detected
+	drinkWait = 1.5,       -- seconds to wait for the drink when no drink animation can be detected
 	usedAt = {},           -- [potionName] = clock of the last successful drink
 	retryAt = {},          -- [potionName] = clock before which a failed drink isn't retried
 }
