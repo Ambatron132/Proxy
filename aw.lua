@@ -91,6 +91,11 @@ local killAura = {
 	lastEngaged = 0, -- tick() of the last aura swing
 	ignore = {},     -- [model] = tick() until which a stuck/unkillable target is skipped
 	range = 15,
+	walkToTarget = false, -- walk toward the target until it is within stopDistance
+	stopDistance = 4,     -- studs from the target where walking stops
+	walking = false,      -- true while the aura is walking toward a target
+	casting = false,      -- true while a skill is being cast (walking waits)
+	walkRetryAt = 0,      -- tick() before which a failed walk is not tried again
 }
 
 local MovementSection = MainFarmTab:CreateSection("Movement Settings")
@@ -795,7 +800,7 @@ local function setKey(key, down)
 end
 
 local function steerStep()
-	if killAura.engaged then
+	if killAura.engaged and not killAura.walking then
 		-- fighting: stand still (no WASD, no sprint) until the aura hands back
 		for _, k in ipairs(MOVE_KEYS) do
 			setKey(k, false)
@@ -2080,6 +2085,91 @@ local function getAuraTarget()
 	return best
 end
 
+-- Walking toward the aura's target: the aura keeps swinging as before, and with "Walk To Target" on it
+-- also walks the character in until the target is within the stop distance. With the movement free it
+-- pathfinds there (sprinting); if another walk owns movement, or no path exists, it steers straight at it.
+local function auraFlatDistance(a, b)
+	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function auraInReach(target)
+	local hrp = getHumanoidRootPart()
+	if not (hrp and target.hrp and target.hrp.Parent) then return false end
+	return auraFlatDistance(hrp.Position, target.hrp.Position) <= (tonumber(killAura.stopDistance) or 4) + 1
+end
+
+local function auraApproachPoint(target, fromPos)
+	local mobPos = target.hrp.Position
+	local away = Vector3.new(fromPos.X - mobPos.X, 0, fromPos.Z - mobPos.Z)
+	if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
+	local stand = mobPos + away.Unit * (tonumber(killAura.stopDistance) or 4)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { getCharacter(), target.model }
+	local hit = workspace:Raycast(stand + Vector3.new(0, 20, 0), Vector3.new(0, -60, 0), params)
+	return hit and hit.Position or stand
+end
+
+local function walkTowardAuraTarget(target)
+	local function active()
+		return killAura.enabled and killAura.walkToTarget and not killAura.casting and not mobFarm.enabled
+	end
+	killAura.walking = true
+	local savedSteer = steerTarget
+	local ownsMovement = not movementBusy
+	if ownsMovement then
+		movementBusy = true
+		sprintOn()
+	end
+	local reached = false
+
+	pcall(function()
+		local startPos = target.hrp.Position
+		local deadline = tick() + 15
+
+		if ownsMovement then
+			local fromPos = getHumanoidRootPart().Position
+			local path = computePath(fromPos, auraApproachPoint(target, fromPos))
+			if path then
+				followPath(path, deadline, nil, {
+					isActive = active,
+					pauseOnAura = false,
+					shouldAbort = function()
+						return isAuraTargetDead(target.model) or auraInReach(target)
+							or (target.hrp.Position - startPos).Magnitude > 8
+					end,
+				})
+			end
+		end
+
+		-- no path, or the path was cut short because the mob moved: steer straight at it
+		local lastPos, lastCheck = getHumanoidRootPart().Position, tick()
+		while active() and tick() < deadline and target.hrp.Parent and not isAuraTargetDead(target.model) do
+			if auraInReach(target) then break end
+			steerTarget = target.hrp.Position
+			if tick() - lastCheck > 0.75 then
+				local pos = getHumanoidRootPart().Position
+				if (pos - lastPos).Magnitude < 1.5 then break end -- not making progress
+				lastPos = pos
+				lastCheck = tick()
+			end
+			RunService.Heartbeat:Wait()
+		end
+		reached = auraInReach(target)
+	end)
+
+	steerTarget = savedSteer
+	if ownsMovement then
+		sprintOff()
+		clearPathLine()
+		movementBusy = false
+	end
+	killAura.walking = false
+	if not reached then
+		killAura.walkRetryAt = tick() + 1
+	end
+end
+
 local function runKillAura()
 	if killAura.running then return end
 	killAura.running = true
@@ -2117,9 +2207,15 @@ local function runKillAura()
 				pcall(function()
 					hrp.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(tp.X, hrp.Position.Y, tp.Z))
 				end)
+				if killAura.walkToTarget and not killAura.walking and not killAura.casting
+					and tick() >= killAura.walkRetryAt and not auraInReach(target) then
+					task.spawn(walkTowardAuraTarget, target)
+				end
 				local skill = nextReadySkill()
 				if skill then
-					castAuraSkill(skill, target)
+					killAura.casting = true
+					pcall(castAuraSkill, skill, target)
+					killAura.casting = false
 				else
 					attackMob(target)
 				end
@@ -2170,6 +2266,27 @@ MainFarmTab:CreateSlider({
 	Flag = "Forge_KillAuraRange",
 	Callback = function(value)
 		killAura.range = value
+	end,
+})
+
+MainFarmTab:CreateToggle({
+	Name = "Kill Aura Walk To Target",
+	CurrentValue = false,
+	Flag = "Forge_KillAuraWalk",
+	Callback = function(v)
+		killAura.walkToTarget = v and true or false
+	end,
+})
+
+MainFarmTab:CreateSlider({
+	Name = "Kill Aura Stop Distance",
+	Range = { 1, 15 },
+	Increment = 1,
+	Suffix = " studs",
+	CurrentValue = killAura.stopDistance,
+	Flag = "Forge_KillAuraStop",
+	Callback = function(value)
+		killAura.stopDistance = value
 	end,
 })
 
