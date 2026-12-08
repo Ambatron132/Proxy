@@ -3543,6 +3543,483 @@ AutoTab:CreateButton({
 	end,
 })
 
+-- AUTO BUY POTIONS
+-- Researched: every regular potion is sold by Maria, at Maria's Potion Shop in Stonewake's Cross (between Miner
+-- Fred's shop and the Forge) and in the Forgotten Kingdom; the potions sit outside her cart. Prices: Health I 150,
+-- Health II 350, Damage I 250, Speed I 200, Luck I 350, Miner I 500 gold. You can only carry a few of each (3 of
+-- every Health / Damage / Speed potion, 10 of Luck / Miner), so the stock target is capped to that.
+-- It keeps each selected potion topped up to the stock target. To buy, it tries in this order, stopping at the
+-- first that raises your stock: (1) the potion's own buy prompt, fired from where you stand; (2) the game's
+-- purchase remotes, found by name; (3) walking to the shop and buying there, then walking back, if allowed.
+do
+	local SAVE_FOLDER = "TheForgeBotFarm"
+	local SAVE_PATH = SAVE_FOLDER .. "/potion_shop.json"
+
+	local buy = {
+		enabled = false,
+		running = false,
+		busy = false,
+		selected = {},
+		target = 3,           -- potions of each kind to keep
+		walk = true,          -- walk to the shop if buying from here doesn't work
+		returnBack = true,    -- walk back to where you were afterwards
+		blockedUntil = {},    -- [potionName] = clock before which a failed buy isn't retried
+		method = nil,         -- the purchase remote + argument shape that worked last time
+		remotes = nil,        -- purchase-looking remotes, found once
+		shopPos = nil,        -- where the potions were last found, kept between sessions
+	}
+
+	pcall(function()
+		if type(isfile) == "function" and type(readfile) == "function" and isfile(SAVE_PATH) then
+			local data = HttpService:JSONDecode(readfile(SAVE_PATH))
+			if type(data) == "table" and tonumber(data.x) and tonumber(data.y) and tonumber(data.z) then
+				buy.shopPos = Vector3.new(data.x, data.y, data.z)
+			end
+		end
+	end)
+
+	local function rememberShop(pos)
+		if not pos then return end
+		buy.shopPos = pos
+		pcall(function()
+			if type(writefile) ~= "function" then return end
+			if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(SAVE_FOLDER) then
+				makefolder(SAVE_FOLDER)
+			end
+			writefile(SAVE_PATH, HttpService:JSONEncode({ x = pos.X, y = pos.Y, z = pos.Z }))
+		end)
+	end
+
+	AutoTab:CreateSection("Auto Buy Potions")
+
+	local BuyStatus = AutoTab:CreateParagraph({ Title = "Potion Buying", Content = "Idle" })
+	local lastBuyStatus
+	local function setBuyStatus(text)
+		if text == lastBuyStatus then return end
+		lastBuyStatus = text
+		pcall(function()
+			BuyStatus:Set({ Title = "Potion Buying", Content = text })
+		end)
+	end
+
+	AutoTab:CreateDropdown({
+		Name = "Potions to Buy",
+		Options = potionOptions,
+		MultipleOptions = true,
+		CurrentOption = buy.selected,
+		Flag = "Auto_BuyPotions_List",
+		Callback = function(opts)
+			if type(opts) == "table" and #opts > 0 then
+				buy.selected = opts
+			else
+				buy.selected = {}
+			end
+		end,
+	})
+
+	AutoTab:CreateSlider({
+		Name = "Keep In Stock (each)",
+		Range = { 1, 10 },
+		Increment = 1,
+		CurrentValue = buy.target,
+		Flag = "Auto_BuyPotions_Target",
+		Callback = function(v)
+			buy.target = v
+		end,
+	})
+
+	-- how many of a potion are in your backpack / hands (a stacked tool counts its stack)
+	local STACK_KEYS = { "Quantity", "Amount", "Count", "Stack" }
+	local function toolCount(tool)
+		for _, key in ipairs(STACK_KEYS) do
+			local v = tonumber(tool:GetAttribute(key))
+			if v and v > 0 then return v end
+			local child = tool:FindFirstChild(key)
+			if child and child:IsA("ValueBase") then
+				local n = tonumber(child.Value)
+				if n and n > 0 then return n end
+			end
+		end
+		return 1
+	end
+
+	local function stockOf(name)
+		local total = 0
+		for _, holder in ipairs({ LocalPlayer:FindFirstChild("Backpack"), LocalPlayer.Character }) do
+			if holder then
+				for _, child in ipairs(holder:GetChildren()) do
+					if child:IsA("Tool") and child.Name == name then
+						total = total + toolCount(child)
+					end
+				end
+			end
+		end
+		return total
+	end
+
+	-- the most you can carry of one potion (found in the guides)
+	local function carryCap(name)
+		local lower = string.lower(name)
+		if lower:find("luck", 1, true) or lower:find("miner", 1, true) then return 10 end
+		return 3
+	end
+
+	local function wantedStock(name)
+		return math.min(tonumber(buy.target) or 3, carryCap(name))
+	end
+
+	-- does this prompt text refer to this potion? Tolerates "Luck Potion I" vs "LuckPotion1", and never lets
+	-- "Health Potion I" match "Health Potion II"
+	local function textMatchesPotion(text, name)
+		local t, n = string.lower(text), string.lower(name)
+		local s, e = t:find(n, 1, true)
+		if s then
+			local nextChar = t:sub(e + 1, e + 1)
+			if nextChar == "" or not nextChar:match("%w") then return true end
+		end
+		-- no spaced match: compare with the separators removed and a trailing I / II turned into 1 / 2
+		local tn = (t:gsub("[^%w]", ""))
+		local nn = (n:gsub("[^%w]", ""))
+		local roman = nn:match("potion(i+)$")
+		if roman then
+			nn = nn:sub(1, #nn - #roman) .. tostring(#roman)
+		end
+		return tn:find(nn, 1, true) ~= nil
+	end
+
+	local function describePrompt(prompt)
+		local parts = { prompt.ObjectText, prompt.ActionText, prompt.Name }
+		local node = prompt.Parent
+		for _ = 1, 4 do
+			if not node or node == workspace then break end
+			table.insert(parts, node.Name)
+			node = node.Parent
+		end
+		return table.concat(parts, " ")
+	end
+
+	local function promptPosition(prompt)
+		local parent = prompt.Parent
+		if not parent then return nil end
+		if parent:IsA("BasePart") then return parent.Position end
+		if parent:IsA("Attachment") then return parent.WorldPosition end
+		if parent:IsA("Model") then return parent:GetPivot().Position end
+		local part = parent:FindFirstAncestorWhichIsA("BasePart")
+		return part and part.Position or nil
+	end
+
+	local function findPotionPrompt(name)
+		local hrp = getHumanoidRootPart()
+		local best, bestDist
+		for _, d in ipairs(workspace:GetDescendants()) do
+			if d:IsA("ProximityPrompt") and textMatchesPotion(describePrompt(d), name) then
+				local pos = promptPosition(d)
+				local dist = (hrp and pos) and (hrp.Position - pos).Magnitude or math.huge
+				if not best or dist < bestDist then best, bestDist = d, dist end
+			end
+		end
+		if not best and buy.shopPos then
+			-- the shop isn't loaded where you are: stream it in and look again
+			pcall(function() LocalPlayer:RequestStreamAroundAsync(buy.shopPos, 5) end)
+			for _, d in ipairs(workspace:GetDescendants()) do
+				if d:IsA("ProximityPrompt") and textMatchesPotion(describePrompt(d), name) then
+					best = d
+					break
+				end
+			end
+		end
+		if best then rememberShop(promptPosition(best)) end
+		return best
+	end
+
+	local function triggerPrompt(prompt)
+		if type(fireproximityprompt) == "function" then
+			if pcall(fireproximityprompt, prompt) then return true end
+		end
+		return pcall(function()
+			prompt:InputHoldBegin()
+			task.wait((prompt.HoldDuration or 0) + 0.1)
+			prompt:InputHoldEnd()
+		end)
+	end
+
+	-- fire a prompt from where you stand: range / line-of-sight / hold limits lifted on this client only
+	local function fireFromHere(prompt)
+		local lifted = { MaxActivationDistance = 100000, RequiresLineOfSight = false, HoldDuration = 0, Enabled = true }
+		local original = {}
+		for key, value in pairs(lifted) do
+			pcall(function()
+				original[key] = prompt[key]
+				prompt[key] = value
+			end)
+		end
+		triggerPrompt(prompt)
+		task.wait(0.6)
+		for key, value in pairs(original) do
+			pcall(function() prompt[key] = value end)
+		end
+	end
+
+	-- purchase-looking remotes in the game's services, never anything that could be a Robux purchase
+	local BAD_REMOTE_WORDS = { "robux", "gamepass", "product", "developer", "marketplace", "prompt", "premium", "gift", "sell" }
+	local function hasAny(text, words)
+		for _, w in ipairs(words) do
+			if text:find(w, 1, true) then return true end
+		end
+		return false
+	end
+
+	local function purchaseRemotes()
+		if buy.remotes then return buy.remotes end
+		local list = {}
+		pcall(function()
+			local services = ReplicatedStorage.Shared.Packages.Knit.Services
+			for _, service in ipairs(services:GetChildren()) do
+				local serviceName = string.lower(service.Name)
+				if not hasAny(serviceName, BAD_REMOTE_WORDS) then
+					for _, d in ipairs(service:GetDescendants()) do
+						if d:IsA("RemoteFunction") or d:IsA("RemoteEvent") then
+							local lower = string.lower(d.Name)
+							if (lower:find("purchase", 1, true) or lower:find("buy", 1, true)) and not hasAny(lower, BAD_REMOTE_WORDS) then
+								table.insert(list, d)
+							end
+						end
+					end
+				end
+			end
+		end)
+		buy.remotes = list
+		return list
+	end
+
+	local ARG_SHAPES = {
+		function(name) return { name, 1 } end,
+		function(name) return { name } end,
+		function(name) return { { Name = name, Amount = 1 } } end,
+		function(name) return { name, { Amount = 1 } } end,
+	}
+
+	local function callRemote(remote, args)
+		if remote:IsA("RemoteEvent") then
+			pcall(function() remote:FireServer(unpack(args)) end)
+			return
+		end
+		local done = false
+		task.spawn(function()
+			pcall(function() remote:InvokeServer(unpack(args)) end)
+			done = true
+		end)
+		local t0 = tick()
+		while not done and tick() - t0 < 2 do
+			task.wait(0.05)
+		end
+	end
+
+	-- try the purchase remotes; true as soon as one of them raises the stock
+	local function buyViaRemotes(name)
+		local before = stockOf(name)
+		local attempts = {}
+		if buy.method and buy.method.remote.Parent then
+			table.insert(attempts, buy.method)
+		else
+			buy.method = nil
+			for _, remote in ipairs(purchaseRemotes()) do
+				for shape = 1, #ARG_SHAPES do
+					table.insert(attempts, { remote = remote, shape = shape })
+				end
+			end
+		end
+		for _, attempt in ipairs(attempts) do
+			if not buy.enabled and not buy.busy then return false end
+			callRemote(attempt.remote, ARG_SHAPES[attempt.shape](name))
+			task.wait(0.4)
+			if stockOf(name) > before then
+				buy.method = attempt
+				return true
+			end
+		end
+		buy.method = nil
+		return false
+	end
+
+	-- one purchase of `name`; true if your stock went up
+	local function buyOnce(name, atShop)
+		local before = stockOf(name)
+		local prompt = findPotionPrompt(name)
+		if prompt then
+			if atShop then
+				triggerPrompt(prompt)
+				task.wait(0.6)
+			else
+				fireFromHere(prompt)
+			end
+			if stockOf(name) > before then return true end
+		end
+		return buyViaRemotes(name)
+	end
+
+	-- a walk to the shop and back; the farms hold still meanwhile (same pause the potion drinking uses)
+	local function shopTrip(names, nameStatus)
+		local hrp = getHumanoidRootPart()
+		if not hrp then return end
+		local origin = hrp.Position
+		local anchor
+		for _, name in ipairs(names) do
+			local prompt = findPotionPrompt(name)
+			if prompt then
+				anchor = promptPosition(prompt)
+				break
+			end
+		end
+		anchor = anchor or buy.shopPos
+		if not anchor then
+			setBuyStatus("Can't find the potion shop, stand near Maria's cart once so it can be remembered")
+			return
+		end
+
+		potionState.drinking = true
+		local ok = pcall(function()
+			setBuyStatus("Walking to the potion shop...")
+			local away = Vector3.new(origin.X - anchor.X, 0, origin.Z - anchor.Z)
+			if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
+			local stand = anchor + away.Unit * 4 + Vector3.new(0, 2, 0)
+			tweenToPosition(stand, oreFarm.tweenSpeed)
+
+			for _, name in ipairs(names) do
+				local need = wantedStock(name) - stockOf(name)
+				while need > 0 and buy.busy do
+					setBuyStatus(string.format("Buying %s (%d left to buy)", name, need))
+					if not buyOnce(name, true) then
+						buy.blockedUntil[name] = tick() + 30
+						break
+					end
+					need = need - 1
+				end
+			end
+
+			if buy.returnBack then
+				setBuyStatus("Walking back...")
+				tweenToPosition(origin, oreFarm.tweenSpeed)
+			end
+		end)
+		potionState.drinking = false
+		return ok
+	end
+
+	-- keep every selected potion at its target stock
+	local function restock()
+		if buy.busy then return end
+		buy.busy = true
+		pcall(function()
+			local stillNeeded = {}
+			for _, name in ipairs(buy.selected) do
+				if (buy.blockedUntil[name] or 0) <= tick() then
+					local need = wantedStock(name) - stockOf(name)
+					-- 1 + 2: from where you stand
+					while need > 0 and buy.busy do
+						setBuyStatus(string.format("Buying %s (%d left to buy)", name, need))
+						if not buyOnce(name, false) then break end
+						need = need - 1
+					end
+					if need > 0 then
+						table.insert(stillNeeded, name)
+					end
+				end
+			end
+
+			-- 3: only what couldn't be bought from here, and only if walking is allowed
+			if #stillNeeded > 0 then
+				if buy.walk then
+					shopTrip(stillNeeded)
+				else
+					for _, name in ipairs(stillNeeded) do
+						buy.blockedUntil[name] = tick() + 30
+					end
+					setBuyStatus("Couldn't buy " .. table.concat(stillNeeded, ", ") .. " from here (turn on Walk To Shop If Needed)")
+				end
+			end
+
+			-- anything still short after all that waits 30s before the next try
+			local summary = {}
+			for _, name in ipairs(buy.selected) do
+				local have = stockOf(name)
+				table.insert(summary, string.format("%s %d/%d", name, have, wantedStock(name)))
+			end
+			if #summary > 0 then setBuyStatus("Stock: " .. table.concat(summary, ", ")) end
+		end)
+		buy.busy = false
+	end
+
+	local function needsRestock()
+		for _, name in ipairs(buy.selected) do
+			if (buy.blockedUntil[name] or 0) <= tick() and stockOf(name) < wantedStock(name) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function buyLoop()
+		if buy.running then return end
+		buy.running = true
+		while buy.enabled and not unloadState.unloaded do
+			if #buy.selected == 0 then
+				setBuyStatus("No potions selected")
+			elseif not potionState.drinking and needsRestock() then
+				restock()
+			end
+			task.wait(2)
+		end
+		buy.running = false
+		setBuyStatus("Idle")
+	end
+
+	onUnload(function()
+		buy.enabled = false
+		buy.busy = false
+		potionState.drinking = false
+	end)
+
+	AutoTab:CreateToggle({
+		Name = "Enable Auto Buy Potions",
+		CurrentValue = false,
+		Flag = "Auto_BuyPotions_Enable",
+		Callback = function(v)
+			buy.enabled = v and true or false
+			if buy.enabled then
+				table.clear(buy.blockedUntil)
+				task.spawn(buyLoop)
+			end
+		end,
+	})
+
+	AutoTab:CreateToggle({
+		Name = "Walk To Shop If Needed",
+		CurrentValue = true,
+		Flag = "Auto_BuyPotions_Walk",
+		Callback = function(v)
+			buy.walk = v and true or false
+		end,
+	})
+
+	AutoTab:CreateToggle({
+		Name = "Walk Back After Buying",
+		CurrentValue = true,
+		Flag = "Auto_BuyPotions_Return",
+		Callback = function(v)
+			buy.returnBack = v and true or false
+		end,
+	})
+
+	AutoTab:CreateButton({
+		Name = "Buy Selected Potions Now",
+		Callback = function()
+			table.clear(buy.blockedUntil)
+			task.spawn(restock)
+		end,
+	})
+end
+
 -- AUTO PLAYER MOVEMENT
 
 local autoMovement = {
@@ -3754,10 +4231,273 @@ local function getInventoryFromUI()
 	return inv
 end
 
+-- INVENTORY WITHOUT THE MENU
+-- The sell code above reads your stash from the inventory window, and that window only has the items in it while
+-- it is open, so with it closed Auto Sell saw nothing. The game's own controllers hold the same stash data
+-- (that is what fills the window), so this finds where, by comparing candidates with the open window once, then
+-- reads it straight from there. The location is saved, so after the first time the window never has to be open.
+-- (Wrapped in a block so only getInventory is a new top-level name; the script is close to Lua's local limit.)
+local getInventory
+do
+local INV_SAVE_FOLDER = "TheForgeBotFarm"
+local INV_SAVE_PATH = INV_SAVE_FOLDER .. "/inventory_source.json"
+local INV_AMOUNT_KEYS = { "Amount", "Quantity", "Count", "Qty" }
+local INV_NAME_KEYS = { "Name", "Item", "ItemName", "Id", "ID" }
+local INV_PATH_HINTS = { "stash", "inventory", "item", "ore", "backpack", "data", "profile", "replica" }
+
+local inventorySource = nil -- { controller = "...", path = { "Data", "Stash" }, verified = bool }
+local inventoryCalibrating = false
+local inventoryWarned = false
+
+local function invNotify(text)
+	pcall(function()
+		Rayfield:Notify({ Title = "Auto Sell", Content = text, Duration = 7 })
+	end)
+end
+
+local function safeGet(t, key)
+	local ok, v = pcall(function() return t[key] end)
+	if ok then return v end
+	return nil
+end
+
+local function invAmount(v)
+	if type(v) == "number" then return v end
+	if type(v) == "table" then
+		for _, key in ipairs(INV_AMOUNT_KEYS) do
+			local n = safeGet(v, key)
+			if type(n) == "number" then return n end
+		end
+	end
+	return nil
+end
+
+-- name -> amount from a table shaped like { Iron = 5 }, { Iron = { Amount = 5 } } or { { Name = "Iron", Amount = 5 } }
+local function extractEntries(t)
+	local entries = {}
+	local seen = 0
+	pcall(function()
+		for k, v in pairs(t) do
+			seen = seen + 1
+			if seen > 600 then break end
+			if type(k) == "string" then
+				local n = invAmount(v)
+				if n then entries[k] = n end
+			elseif type(v) == "table" then
+				local name
+				for _, key in ipairs(INV_NAME_KEYS) do
+					local x = safeGet(v, key)
+					if type(x) == "string" then
+						name = x
+						break
+					end
+				end
+				local n = invAmount(v)
+				if name and n then entries[name] = (entries[name] or 0) + n end
+			end
+		end
+	end)
+	return entries
+end
+
+local function getKnitModule()
+	local ok, knit = pcall(function()
+		return require(ReplicatedStorage.Shared.Packages.Knit)
+	end)
+	if ok and type(knit) == "table" and type(knit.GetController) == "function" then return knit end
+	return nil
+end
+
+local function resolveSource(src)
+	local knit = getKnitModule()
+	if not knit then return nil end
+	local ok, node = pcall(knit.GetController, src.controller)
+	if not (ok and type(node) == "table") then return nil end
+	for _, key in ipairs(src.path) do
+		local okKey, nextNode = pcall(function() return node[key] end)
+		if not (okKey and type(nextNode) == "table") then return nil end
+		node = nextNode
+	end
+	return node
+end
+
+local function readSource(src)
+	local node = resolveSource(src)
+	if not node then return nil end
+	return extractEntries(node)
+end
+
+local function saveInventorySource()
+	pcall(function()
+		if type(writefile) ~= "function" or not inventorySource then return end
+		if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(INV_SAVE_FOLDER) then
+			makefolder(INV_SAVE_FOLDER)
+		end
+		writefile(INV_SAVE_PATH, HttpService:JSONEncode({
+			controller = inventorySource.controller,
+			path = inventorySource.path,
+		}))
+	end)
+end
+
+pcall(function()
+	if type(isfile) == "function" and type(readfile) == "function" and isfile(INV_SAVE_PATH) then
+		local data = HttpService:JSONDecode(readfile(INV_SAVE_PATH))
+		if type(data) == "table" and type(data.controller) == "string" and type(data.path) == "table" then
+			inventorySource = { controller = data.controller, path = data.path, verified = false }
+		end
+	end
+end)
+
+-- Walks every controller's tables looking for the one that holds the stash. With the open window (uiInv)
+-- the match is checked against what is on screen; without it, the best-looking candidate is used.
+local function searchInventorySource(known, uiInv)
+	local knit = getKnitModule()
+	local folder = ReplicatedStorage:FindFirstChild("Controllers")
+	if not (knit and folder) then return nil end
+
+	local best, bestScore = nil, 0
+	local visited, nodes = {}, 0
+	for _, controllerInstance in ipairs(folder:GetChildren()) do
+		local ok, root = pcall(knit.GetController, controllerInstance.Name)
+		if ok and type(root) == "table" then
+			local queue = { { root, {}, 0 } }
+			local head = 1
+			while queue[head] do
+				local node, path, depth = queue[head][1], queue[head][2], queue[head][3]
+				head = head + 1
+				if not visited[node] then
+					visited[node] = true
+					nodes = nodes + 1
+					if nodes % 400 == 0 then task.wait() end
+					if nodes > 8000 then return best end
+
+					local entries = extractEntries(node)
+					local overlap, agree = 0, 0
+					for name in pairs(known) do
+						local n = entries[name]
+						if n then
+							overlap = overlap + 1
+							if uiInv and n == uiInv[name] then agree = agree + 1 end
+						end
+					end
+
+					local score = 0
+					if uiInv then
+						if overlap >= 1 and agree >= math.max(1, math.ceil(overlap * 0.7)) then score = agree end
+					elseif overlap >= 2 then
+						local joined = string.lower(controllerInstance.Name .. "." .. table.concat(path, "."))
+						for _, hint in ipairs(INV_PATH_HINTS) do
+							if joined:find(hint, 1, true) then
+								score = overlap
+								break
+							end
+						end
+					end
+					if score > bestScore then
+						local copy = {}
+						for i, key in ipairs(path) do copy[i] = key end
+						best = { controller = controllerInstance.Name, path = copy, verified = uiInv ~= nil }
+						bestScore = score
+					end
+
+					if depth < 6 then
+						pcall(function()
+							for k, v in pairs(node) do
+								if type(k) == "string" and type(v) == "table" and not visited[v] then
+									local childPath = {}
+									for i, key in ipairs(path) do childPath[i] = key end
+									childPath[#childPath + 1] = k
+									queue[#queue + 1] = { v, childPath, depth + 1 }
+								end
+							end
+						end)
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- while the window is open: confirm (or find) where the data lives
+local function calibrateInventory(uiInv)
+	if inventoryCalibrating then return end
+	inventoryCalibrating = true
+	pcall(function()
+		-- a saved / earlier source that still matches the window is good as it is
+		if inventorySource then
+			local entries = readSource(inventorySource)
+			if entries then
+				local overlap, agree = 0, 0
+				for name, qty in pairs(uiInv) do
+					if entries[name] then
+						overlap = overlap + 1
+						if entries[name] == qty then agree = agree + 1 end
+					end
+				end
+				if overlap >= 1 and agree >= math.max(1, math.ceil(overlap * 0.7)) then
+					inventorySource.verified = true
+					return
+				end
+			end
+		end
+
+		local known = {}
+		for name in pairs(uiInv) do known[name] = true end
+		local found = searchInventorySource(known, uiInv)
+		if found then
+			inventorySource = found
+			saveInventorySource()
+			invNotify("Auto Sell can now read your stash with the inventory closed.")
+		end
+	end)
+	inventoryCalibrating = false
+end
+
+-- Where the items come from: the open window if it has any (and that teaches the data location), otherwise
+-- the game's own stash data. Returns the items and a label for where they came from.
+function getInventory()
+	local ui = getInventoryFromUI()
+	if next(ui) then
+		if not (inventorySource and inventorySource.verified) then
+			task.spawn(calibrateInventory, ui)
+		end
+		return ui, "menu"
+	end
+
+	if inventorySource then
+		local entries = readSource(inventorySource)
+		if entries and next(entries) then return entries, "data" end
+	elseif not inventoryCalibrating then
+		-- nothing learned yet and the window is closed: try the best-looking candidate
+		inventoryCalibrating = true
+		task.spawn(function()
+			pcall(function()
+				local known = {}
+				for _, name in ipairs(oreOptions) do known[name] = true end
+				for _, name in ipairs(autoSell.selectedInvItems or {}) do known[name] = true end
+				local found = searchInventorySource(known, nil)
+				if found then
+					inventorySource = found
+				end
+			end)
+			inventoryCalibrating = false
+		end)
+	end
+
+	if not inventoryWarned then
+		inventoryWarned = true
+		invNotify("Can't read your stash with the inventory closed yet. Open your inventory once and Auto Sell will learn where the game keeps it.")
+	end
+	return {}, "none"
+end
+end
+
 local InvDropdown -- Forward declaration
 
 local function RefreshInventoryList()
-	local inv = getInventoryFromUI()
+	local inv = getInventory()
 	local options = {}
 	for name, _ in pairs(inv) do
 		table.insert(options, name)
@@ -3765,7 +4505,7 @@ local function RefreshInventoryList()
 	table.sort(options)
 	
 	if #options == 0 then
-		options = {"No items found (Open Stash)"}
+		options = {"No items found (open your inventory once)"}
 	end
 	
 	currentInvOptions = options
@@ -3778,7 +4518,7 @@ local function RefreshInventoryList()
 end
 
 local function performAutoSell()
-	local inv = getInventoryFromUI()
+	local inv = getInventory()
 	local basket = {}
 	local hasItems = false
 	
