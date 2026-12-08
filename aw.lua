@@ -1798,7 +1798,7 @@ local auraSkills = {
 
 local function tapSkillKey(key)
 	pcall(function() VirtualInputManager:SendKeyEvent(true, key, false, game) end)
-	task.wait(0.05)
+	task.wait(0.03)
 	pcall(function() VirtualInputManager:SendKeyEvent(false, key, false, game) end)
 end
 
@@ -1839,7 +1839,24 @@ local function waitActionIdle(maxTime, quiet, isActive)
 			idleSince = idleSince or tick()
 			if tick() - idleSince >= quiet then return true end
 		end
-		task.wait(0.03)
+		RunService.Heartbeat:Wait()
+	end
+	return false
+end
+
+-- true the frame every track in `tracks` has stopped, false if `maxTime` runs out first
+local function waitTracksEnded(tracks, maxTime, isActive)
+	local started = tick()
+	while isActive() and tick() - started < maxTime do
+		local anyPlaying = false
+		for track in pairs(tracks) do
+			if track.IsPlaying then
+				anyPlaying = true
+				break
+			end
+		end
+		if not anyPlaying then return true end
+		RunService.Heartbeat:Wait()
 	end
 	return false
 end
@@ -1862,37 +1879,42 @@ local function faceTarget(target)
 	end)
 end
 
--- Runs in place of a swing: no attackMob calls happen while this is going
+-- Runs in place of a swing: no attackMob calls happen while this is going. There is no padding after the
+-- skill: it waits only for the skill's own animation and returns the frame that animation ends, so the next
+-- swing follows straight on. Returns true if a skill was cast.
 local function castAuraSkill(skill, target, isActive)
 	isActive = isActive or function() return killAura.enabled end
 	-- 1. no new swings; let the one in flight finish so it can't swallow the key press
-	waitActionIdle(0.6, 0.05, isActive)
+	waitActionIdle(0.6, 0, isActive)
 	skill.last = tick()
 
-	-- 2. press, and check that a new action animation really started
+	-- 2. press, and check frame by frame that a new action animation really started
 	for _ = 1, 3 do
-		if not isActive() then return end
+		if not isActive() then return false end
 		faceTarget(target)
 		local before = playingActionTracks()
 		tapSkillKey(skill.key)
 
-		local started = false
+		local started = {}
+		local didStart = false
 		local deadline = tick() + 0.35
-		while not started and tick() < deadline do
+		while not didStart and tick() < deadline do
 			for track in pairs(playingActionTracks()) do
-				if not before[track] then started = true end
+				if not before[track] then
+					started[track] = true
+					didStart = true
+				end
 			end
-			if not started then task.wait(0.03) end
+			if not didStart then RunService.Heartbeat:Wait() end
 		end
 
-		if started then
-			-- 3. stay still until the skill has played out, so a swing can't cancel it
-			task.wait(0.1)
-			waitActionIdle(2.5, 0.2, isActive)
-			return
+		if didStart then
+			-- 3. hold still only until that animation is over, then hand straight back to swinging
+			waitTracksEnded(started, 2.5, isActive)
+			return true
 		end
-		task.wait(0.1)
 	end
+	return false
 end
 
 -- Where to attack from: on the mob (the original), above it, or below it. Above/Below hold the character at
@@ -2103,6 +2125,7 @@ local function runKillAura()
 	local switched = false
 	local lastSeen = 0
 	local focus, focusSince = nil, 0
+	local skipWait = false -- true right after a skill, so the next swing isn't delayed by the swing interval
 	while killAura.enabled do
 		if mobFarm.enabled then
 			-- Auto Farm Mobs already attacks; don't double up
@@ -2136,7 +2159,7 @@ local function runKillAura()
 				end)
 				local skill = nextReadySkill()
 				if skill then
-					castAuraSkill(skill, target)
+					skipWait = castAuraSkill(skill, target)
 				else
 					attackMob(target)
 				end
@@ -2159,9 +2182,13 @@ local function runKillAura()
 			end
 			switched = false
 		end
-		local interval = tonumber(mobFarm.attackInterval) or 0.1
-		if interval < 0.02 then interval = 0.02 end
-		task.wait(interval)
+		if skipWait then
+			skipWait = false
+		else
+			local interval = tonumber(mobFarm.attackInterval) or 0.1
+			if interval < 0.02 then interval = 0.02 end
+			task.wait(interval)
+		end
 	end
 	killAura.engaged = false
 	killAura.running = false
