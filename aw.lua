@@ -1793,7 +1793,7 @@ end
 local SKILL_MARGIN = 0.15
 local auraSkills = {
 	{ name = "Z", key = Enum.KeyCode.Z, cooldown = 6, enabled = false, last = 0 },
-	{ name = "X", key = Enum.KeyCode.X, cooldown = 6, enabled = false, last = 0 },
+	{ name = "X", key = Enum.KeyCode.X, cooldown = 7.5, enabled = false, last = 0 },
 }
 
 local function tapSkillKey(key)
@@ -2193,7 +2193,7 @@ MainFarmTab:CreateSlider({
 MainFarmTab:CreateSection("Skills (Kill Aura + Auto Farm Mobs)")
 
 MainFarmTab:CreateToggle({
-	Name = "Skill Z",
+	Name = "Skill Z (6s cooldown)",
 	CurrentValue = false,
 	Flag = "Forge_KillAuraSkillZ",
 	Callback = function(v)
@@ -2202,7 +2202,7 @@ MainFarmTab:CreateToggle({
 })
 
 MainFarmTab:CreateToggle({
-	Name = "Skill X",
+	Name = "Skill X (7.5s cooldown)",
 	CurrentValue = false,
 	Flag = "Forge_KillAuraSkillX",
 	Callback = function(v)
