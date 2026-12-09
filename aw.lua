@@ -3546,11 +3546,11 @@ AutoTab:CreateButton({
 -- AUTO BUY POTIONS
 -- Researched: every regular potion is sold by Maria, at Maria's Potion Shop in Stonewake's Cross (between Miner
 -- Fred's shop and the Forge) and in the Forgotten Kingdom; the potions sit outside her cart. Prices: Health I 150,
--- Health II 350, Damage I 250, Speed I 200, Luck I 350, Miner I 500 gold. You can only carry a few of each (3 of
--- every Health / Damage / Speed potion, 10 of Luck / Miner), so the stock target is capped to that.
--- It keeps each selected potion topped up to the stock target. To buy, it tries in this order, stopping at the
--- first that raises your stock: (1) the potion's own buy prompt, fired from where you stand; (2) the game's
--- purchase remotes, found by name; (3) walking to the shop and buying there, then walking back, if allowed.
+-- Health II 350, Damage I 250, Speed I 200, Luck I 350, Miner I 500 gold.
+-- When a selected potion runs out (none left in your backpack or hands) it buys one stack of 10 pieces, once.
+-- To buy, it tries in this order, stopping at the first that raises your stock: (1) the potion's own buy
+-- prompt, fired from where you stand; (2) the game's purchase remotes, found by name; (3) walking to the shop
+-- and buying there, then walking back, if allowed.
 do
 	local SAVE_FOLDER = "TheForgeBotFarm"
 	local SAVE_PATH = SAVE_FOLDER .. "/potion_shop.json"
@@ -3560,7 +3560,7 @@ do
 		running = false,
 		busy = false,
 		selected = {},
-		target = 3,           -- potions of each kind to keep
+		stackSize = 10,       -- pieces in one stack: what gets bought when a potion runs out
 		walk = true,          -- walk to the shop if buying from here doesn't work
 		returnBack = true,    -- walk back to where you were afterwards
 		blockedUntil = {},    -- [potionName] = clock before which a failed buy isn't retried
@@ -3617,19 +3617,8 @@ do
 		end,
 	})
 
-	AutoTab:CreateSlider({
-		Name = "Keep In Stock (each)",
-		Range = { 1, 10 },
-		Increment = 1,
-		CurrentValue = buy.target,
-		Flag = "Auto_BuyPotions_Target",
-		Callback = function(v)
-			buy.target = v
-		end,
-	})
-
 	-- how many of a potion are in your backpack / hands (a stacked tool counts its stack)
-	local STACK_KEYS = { "Quantity", "Amount", "Count", "Stack" }
+	local STACK_KEYS = { "Quantity", "Amount", "Count", "Stack", "Qty" }
 	local function toolCount(tool)
 		for _, key in ipairs(STACK_KEYS) do
 			local v = tonumber(tool:GetAttribute(key))
@@ -3638,6 +3627,17 @@ do
 			if child and child:IsA("ValueBase") then
 				local n = tonumber(child.Value)
 				if n and n > 0 then return n end
+			end
+		end
+		-- some tools keep their stack size inside the ItemJSON attribute
+		local json = tool:GetAttribute("ItemJSON")
+		if type(json) == "string" and json ~= "" then
+			local ok, data = pcall(function() return HttpService:JSONDecode(json) end)
+			if ok and type(data) == "table" then
+				for _, key in ipairs(STACK_KEYS) do
+					local n = tonumber(data[key])
+					if n and n > 0 then return n end
+				end
 			end
 		end
 		return 1
@@ -3655,17 +3655,6 @@ do
 			end
 		end
 		return total
-	end
-
-	-- the most you can carry of one potion (found in the guides)
-	local function carryCap(name)
-		local lower = string.lower(name)
-		if lower:find("luck", 1, true) or lower:find("miner", 1, true) then return 10 end
-		return 3
-	end
-
-	local function wantedStock(name)
-		return math.min(tonumber(buy.target) or 3, carryCap(name))
 	end
 
 	-- does this prompt text refer to this potion? Tolerates "Luck Potion I" vs "LuckPotion1", and never lets
@@ -3793,10 +3782,10 @@ do
 	end
 
 	local ARG_SHAPES = {
-		function(name) return { name, 1 } end,
+		function(name, qty) return { name, qty } end,
 		function(name) return { name } end,
-		function(name) return { { Name = name, Amount = 1 } } end,
-		function(name) return { name, { Amount = 1 } } end,
+		function(name, qty) return { { Name = name, Amount = qty } } end,
+		function(name, qty) return { name, { Amount = qty } } end,
 	}
 
 	local function callRemote(remote, args)
@@ -3815,8 +3804,8 @@ do
 		end
 	end
 
-	-- try the purchase remotes; true as soon as one of them raises the stock
-	local function buyViaRemotes(name)
+	-- try the purchase remotes (asking for `qty` pieces); true as soon as one of them raises the stock
+	local function buyViaRemotes(name, qty)
 		local before = stockOf(name)
 		local attempts = {}
 		if buy.method and buy.method.remote.Parent then
@@ -3831,7 +3820,7 @@ do
 		end
 		for _, attempt in ipairs(attempts) do
 			if not buy.enabled and not buy.busy then return false end
-			callRemote(attempt.remote, ARG_SHAPES[attempt.shape](name))
+			callRemote(attempt.remote, ARG_SHAPES[attempt.shape](name, qty))
 			task.wait(0.4)
 			if stockOf(name) > before then
 				buy.method = attempt
@@ -3842,11 +3831,10 @@ do
 		return false
 	end
 
-	-- one purchase of `name`; true if your stock went up
-	local function buyOnce(name, atShop)
+	-- one purchase action for `name` (a prompt fire or a remote call); true if your stock went up
+	local function buyOnce(name, atShop, qty, prompt)
 		local before = stockOf(name)
-		local prompt = findPotionPrompt(name)
-		if prompt then
+		if prompt and prompt.Parent and not buy.method then
 			if atShop then
 				triggerPrompt(prompt)
 				task.wait(0.6)
@@ -3855,11 +3843,28 @@ do
 			end
 			if stockOf(name) > before then return true end
 		end
-		return buyViaRemotes(name)
+		return buyViaRemotes(name, qty)
+	end
+
+	-- buy one stack (buy.stackSize pieces) of `name`; returns how many pieces your stock went up by.
+	-- One purchase may give a single piece or the whole stack, so it keeps going until the stack is in,
+	-- and stops the moment a purchase doesn't raise the stock (out of gold, nothing to click, ...).
+	local function buyStack(name, atShop)
+		local start = stockOf(name)
+		local goal = start + buy.stackSize
+		local prompt = not buy.method and findPotionPrompt(name) or nil
+		for _ = 1, buy.stackSize do
+			if (not buy.enabled and not buy.busy) or unloadState.unloaded then break end
+			local have = stockOf(name)
+			if have >= goal then break end
+			setBuyStatus(string.format("Buying %s (%d/%d)", name, have - start, buy.stackSize))
+			if not buyOnce(name, atShop, goal - have, prompt) then break end
+		end
+		return stockOf(name) - start
 	end
 
 	-- a walk to the shop and back; the farms hold still meanwhile (same pause the potion drinking uses)
-	local function shopTrip(names, nameStatus)
+	local function shopTrip(names)
 		local hrp = getHumanoidRootPart()
 		if not hrp then return end
 		local origin = hrp.Position
@@ -3886,14 +3891,10 @@ do
 			tweenToPosition(stand, oreFarm.tweenSpeed)
 
 			for _, name in ipairs(names) do
-				local need = wantedStock(name) - stockOf(name)
-				while need > 0 and buy.busy do
-					setBuyStatus(string.format("Buying %s (%d left to buy)", name, need))
-					if not buyOnce(name, true) then
+				if buy.busy and stockOf(name) == 0 then
+					if buyStack(name, true) == 0 then
 						buy.blockedUntil[name] = tick() + 30
-						break
 					end
-					need = need - 1
 				end
 			end
 
@@ -3906,22 +3907,28 @@ do
 		return ok
 	end
 
-	-- keep every selected potion at its target stock
+	-- a potion counts as run out when none of it is left in your backpack or hands
+	local function needsRestock()
+		for _, name in ipairs(buy.selected) do
+			if (buy.blockedUntil[name] or 0) <= tick() and stockOf(name) == 0 then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- buy one stack of every selected potion that has run out
 	local function restock()
 		if buy.busy then return end
 		buy.busy = true
 		pcall(function()
 			local stillNeeded = {}
 			for _, name in ipairs(buy.selected) do
-				if (buy.blockedUntil[name] or 0) <= tick() then
-					local need = wantedStock(name) - stockOf(name)
+				if (buy.blockedUntil[name] or 0) <= tick() and stockOf(name) == 0 then
+					setBuyStatus(string.format("%s ran out, buying a stack of %d...", name, buy.stackSize))
 					-- 1 + 2: from where you stand
-					while need > 0 and buy.busy do
-						setBuyStatus(string.format("Buying %s (%d left to buy)", name, need))
-						if not buyOnce(name, false) then break end
-						need = need - 1
-					end
-					if need > 0 then
+					buyStack(name, false)
+					if stockOf(name) == 0 then
 						table.insert(stillNeeded, name)
 					end
 				end
@@ -3939,24 +3946,14 @@ do
 				end
 			end
 
-			-- anything still short after all that waits 30s before the next try
+			-- anything still at zero after all that waits 30s before the next try
 			local summary = {}
 			for _, name in ipairs(buy.selected) do
-				local have = stockOf(name)
-				table.insert(summary, string.format("%s %d/%d", name, have, wantedStock(name)))
+				table.insert(summary, string.format("%s x%d", name, stockOf(name)))
 			end
 			if #summary > 0 then setBuyStatus("Stock: " .. table.concat(summary, ", ")) end
 		end)
 		buy.busy = false
-	end
-
-	local function needsRestock()
-		for _, name in ipairs(buy.selected) do
-			if (buy.blockedUntil[name] or 0) <= tick() and stockOf(name) < wantedStock(name) then
-				return true
-			end
-		end
-		return false
 	end
 
 	local function buyLoop()
