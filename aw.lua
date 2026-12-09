@@ -110,6 +110,18 @@ local killAura = {
 	range = 15,
 }
 
+-- Auto Block (from NexaHub): while a mob is close and you aren't attacking, keep the weapon in hand
+local autoBlock = {
+	enabled = false,
+	running = false,
+	range = 16,       -- studs: a mob this close counts
+	hold = false,     -- also hold the block key (F) while idle with a mob near
+	idleOnly = true,  -- only act when you haven't attacked for `quiet` seconds; off = act even while attacking
+	quiet = 0.35,     -- seconds without an attack before it counts as idle
+	holding = false,
+	lastAttack = 0,   -- os.clock() of the last swing or skill, set by attackMob / the skill code
+}
+
 local MovementSection = MainFarmTab:CreateSection("Movement Settings")
 
 MainFarmTab:CreateSlider({
@@ -1723,6 +1735,7 @@ local function attackMob(mobInfo)
 	local toolActivated = toolServiceRF:WaitForChild("ToolActivated")
 	local args = { "Weapon" }
 
+	autoBlock.lastAttack = os.clock()
 	pcall(function()
 		toolActivated:InvokeServer(unpack(args))
 	end)
@@ -1797,6 +1810,7 @@ local auraSkills = {
 }
 
 local function tapSkillKey(key)
+	autoBlock.lastAttack = os.clock()
 	pcall(function() VirtualInputManager:SendKeyEvent(true, key, false, game) end)
 	task.wait(0.03)
 	pcall(function() VirtualInputManager:SendKeyEvent(false, key, false, game) end)
@@ -1911,6 +1925,7 @@ local function castAuraSkill(skill, target, isActive)
 		if didStart then
 			-- 3. hold still only until that animation is over, then hand straight back to swinging
 			waitTracksEnded(started, 2.5, isActive)
+			autoBlock.lastAttack = os.clock()
 			return true
 		end
 	end
@@ -2075,6 +2090,128 @@ MainFarmTab:CreateToggle({
 		end)
 	end,
 })
+
+-- AUTO BLOCK (while idle)
+-- Taken from NexaHub: whenever a mob is within range and nothing has been swung for a moment, the weapon is
+-- put in your hand so you're ready to block. It stands down while you or a farm is attacking, while the ore
+-- farm runs (which keeps the pickaxe in hand) and while a potion is being drunk.
+-- "Hold Block Key (F)" additionally holds the block key while it is idle with a mob near, and lets go the
+-- moment an attack starts or the mob is gone. Block needs the weapon out (and Shift-Lock on in the game).
+do
+local function mobNearForBlock()
+	local living = workspace:FindFirstChild("Living")
+	local hrp = getHumanoidRootPart()
+	if not (living and hrp) then return false end
+
+	local filter = {}
+	for _, name in ipairs(mobFarm.selectedMobs or {}) do filter[name] = true end
+	local useFilter = next(filter) ~= nil
+
+	for _, model in ipairs(living:GetChildren()) do
+		if model:IsA("Model") and model ~= LocalPlayer.Character
+			and not Players:GetPlayerFromCharacter(model) and model:GetAttribute("IsNpc") ~= false
+			and not isMobDead(model) then
+			local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("HRP")
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			if root and root:IsA("BasePart") and (not hum or hum.Health > 0)
+				and (not useFilter or filter[normalizeMobName(model.Name)]) then
+				if (root.Position - hrp.Position).Magnitude <= autoBlock.range then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function setBlockKey(down)
+	if autoBlock.holding == down then return end
+	autoBlock.holding = down
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(down, Enum.KeyCode.F, false, game)
+	end)
+end
+
+local function autoBlockLoop()
+	if autoBlock.running then return end
+	autoBlock.running = true
+	while autoBlock.enabled and not unloadState.unloaded do
+		task.wait(0.2)
+		local idle = (not autoBlock.idleOnly) or os.clock() >= autoBlock.lastAttack + autoBlock.quiet
+		local standDown = oreFarm.enabled or potionState.drinking
+		if idle and not standDown and mobNearForBlock() then
+			ensureWeaponEquipped()
+			setBlockKey(autoBlock.hold)
+		else
+			setBlockKey(false)
+		end
+	end
+	setBlockKey(false)
+	autoBlock.running = false
+end
+onUnload(function()
+	autoBlock.enabled = false
+	setBlockKey(false)
+end)
+
+MainFarmTab:CreateSection("Auto Block")
+
+MainFarmTab:CreateToggle({
+	Name = "Auto Block (While Idle)",
+	CurrentValue = false,
+	Flag = "Forge_AutoBlock",
+	Callback = function(v)
+		autoBlock.enabled = v and true or false
+		if autoBlock.enabled then
+			task.spawn(autoBlockLoop)
+		end
+	end,
+})
+
+MainFarmTab:CreateSlider({
+	Name = "Auto Block Range (studs)",
+	Range = { 5, 40 },
+	Increment = 1,
+	Suffix = " studs",
+	CurrentValue = autoBlock.range,
+	Flag = "Forge_AutoBlockRange",
+	Callback = function(value)
+		autoBlock.range = value
+	end,
+})
+
+MainFarmTab:CreateToggle({
+	Name = "Only While Idle",
+	CurrentValue = true,
+	Flag = "Forge_AutoBlockIdleOnly",
+	Callback = function(v)
+		autoBlock.idleOnly = v and true or false
+	end,
+})
+
+MainFarmTab:CreateSlider({
+	Name = "Idle Delay (s)",
+	Range = { 0, 1 },
+	Increment = 0.05,
+	Suffix = "s",
+	CurrentValue = autoBlock.quiet,
+	Flag = "Forge_AutoBlockQuiet",
+	Callback = function(value)
+		autoBlock.quiet = value
+	end,
+})
+
+MainFarmTab:CreateToggle({
+	Name = "Hold Block Key (F) While Idle",
+	CurrentValue = false,
+	Flag = "Forge_AutoBlockHold",
+	Callback = function(v)
+		autoBlock.hold = v and true or false
+		if not autoBlock.hold then setBlockKey(false) end
+	end,
+})
+
+end
 
 -- Kill Aura: hits any living mob inside the range around the player (no pathing, no teleport)
 MainFarmTab:CreateSection("Kill Aura")
