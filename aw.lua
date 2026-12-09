@@ -4344,7 +4344,7 @@ pcall(function()
 	if type(isfile) == "function" and type(readfile) == "function" and isfile(INV_SAVE_PATH) then
 		local data = HttpService:JSONDecode(readfile(INV_SAVE_PATH))
 		if type(data) == "table" and type(data.controller) == "string" and type(data.path) == "table" then
-			inventorySource = { controller = data.controller, path = data.path, verified = false }
+			inventorySource = { controller = data.controller, path = data.path, verified = false, trusted = true }
 		end
 	end
 end)
@@ -4397,7 +4397,7 @@ local function searchInventorySource(known, uiInv)
 					if score > bestScore then
 						local copy = {}
 						for i, key in ipairs(path) do copy[i] = key end
-						best = { controller = controllerInstance.Name, path = copy, verified = uiInv ~= nil }
+						best = { controller = controllerInstance.Name, path = copy, verified = uiInv ~= nil, trusted = uiInv ~= nil }
 						bestScore = score
 					end
 
@@ -4455,8 +4455,143 @@ local function calibrateInventory(uiInv)
 	inventoryCalibrating = false
 end
 
--- Where the items come from: the open window if it has any (and that teaches the data location), otherwise
--- the game's own stash data. Returns the items and a label for where they came from.
+-- Reading the window without you opening it. The rows are only built while the window is open, so when it's
+-- closed this opens it for the script's own use and nobody sees it: the menu's ScreenGui is switched off (so
+-- nothing is drawn) while its frames are set to visible, which is what makes the game fill in the rows. Then
+-- everything is put back. If that doesn't fill them, it presses the bag button the same hidden way.
+local lastHiddenAt, lastHiddenInv = 0, {}
+
+local function stashChain()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local menu = pg and pg:FindFirstChild("Menu")
+	local f1 = menu and menu:FindFirstChild("Frame")
+	local f2 = f1 and f1:FindFirstChild("Frame")
+	local menus = f2 and f2:FindFirstChild("Menus")
+	local stash = menus and menus:FindFirstChild("Stash")
+	return { menu, f1, f2, menus, stash }
+end
+
+local function chainVisible(chain)
+	if not chain[5] then return false end
+	for i = 2, 5 do
+		if chain[i] and chain[i]:IsA("GuiObject") and not chain[i].Visible then return false end
+	end
+	return true
+end
+
+local function waitForRows(seconds)
+	local deadline = tick() + seconds
+	local inv = {}
+	while tick() < deadline do
+		inv = getInventoryFromUI()
+		if next(inv) then return inv end
+		task.wait(0.05)
+	end
+	return inv
+end
+
+local function readInventoryHidden(chain)
+	local menu = chain[1]
+	if not (menu and menu:IsA("ScreenGui") and chain[5]) then return {} end
+	local menuEnabled = menu.Enabled
+	local savedVisible = {}
+	menu.Enabled = false -- nothing is drawn while the frames are "open"
+	for i = 2, 5 do
+		local inst = chain[i]
+		if inst and inst:IsA("GuiObject") then
+			savedVisible[inst] = inst.Visible
+			inst.Visible = true
+		end
+	end
+	local inv = waitForRows(1.2)
+	for inst, was in pairs(savedVisible) do
+		pcall(function() inst.Visible = was end)
+	end
+	menu.Enabled = menuEnabled
+	return inv
+end
+
+local function findBagButton()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if not pg then return nil end
+	local menu = pg:FindFirstChild("Menu")
+	local fallback
+	for _, d in ipairs(pg:GetDescendants()) do
+		if d:IsA("GuiButton") and d.Visible then
+			local text = string.lower(d.Name .. " " .. ((d:IsA("TextButton") and d.Text) or ""))
+			if (text:find("stash", 1, true) or text:find("bag", 1, true) or text:find("inventory", 1, true)
+				or text:find("backpack", 1, true))
+				and not (text:find("close", 1, true) or text:find("exit", 1, true) or text:find("sell", 1, true)) then
+				if menu and d:IsDescendantOf(menu) then
+					fallback = fallback or d
+				else
+					return d
+				end
+			end
+		end
+	end
+	return fallback
+end
+
+local function clickButton(btn)
+	if type(firesignal) == "function" then
+		local ok1 = pcall(function() firesignal(btn.MouseButton1Click) end)
+		local ok2 = pcall(function() firesignal(btn.Activated) end)
+		if ok1 or ok2 then return end
+	end
+	if type(getconnections) == "function" then
+		local fired = false
+		pcall(function()
+			for _, conn in ipairs(getconnections(btn.MouseButton1Click)) do
+				pcall(function() conn:Fire() end)
+				fired = true
+			end
+		end)
+		if fired then return end
+	end
+	-- a real click through the input system, at the middle of the button
+	local inset = game:GetService("GuiService"):GetGuiInset()
+	local pos, size = btn.AbsolutePosition, btn.AbsoluteSize
+	local x, y = pos.X + size.X / 2, pos.Y + size.Y / 2 + inset.Y
+	pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0) end)
+	task.wait(0.05)
+	pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0) end)
+end
+
+local function readInventoryViaButton(chain)
+	local btn = findBagButton()
+	if not btn then return {} end
+	local menu = chain[1]
+	local menuEnabled = menu and menu.Enabled
+	local keepHidden
+	if menu and menu:IsA("ScreenGui") then
+		keepHidden = RunService.Heartbeat:Connect(function() menu.Enabled = false end)
+	end
+	clickButton(btn)
+	local inv = waitForRows(1.5)
+	if chainVisible(stashChain()) then
+		clickButton(btn) -- it opened: press again to close it
+		task.wait(0.2)
+	end
+	if keepHidden then keepHidden:Disconnect() end
+	if menu and menuEnabled ~= nil then menu.Enabled = menuEnabled end
+	return inv
+end
+
+local function silentInventoryRead()
+	if tick() - lastHiddenAt < 4 and next(lastHiddenInv) then return lastHiddenInv end
+	local chain = stashChain()
+	local inv = readInventoryHidden(chain)
+	if not next(inv) then
+		inv = readInventoryViaButton(chain)
+	end
+	lastHiddenAt = tick()
+	lastHiddenInv = inv
+	return inv
+end
+
+-- Where the items come from, in order: the open window; the game's own stash data once its location is
+-- known; the window opened out of sight. Returns the items and a label for where they came from.
 function getInventory()
 	local ui = getInventoryFromUI()
 	if next(ui) then
@@ -4466,11 +4601,28 @@ function getInventory()
 		return ui, "menu"
 	end
 
-	if inventorySource then
+	if inventorySource and inventorySource.trusted then
 		local entries = readSource(inventorySource)
 		if entries and next(entries) then return entries, "data" end
-	elseif not inventoryCalibrating then
-		-- nothing learned yet and the window is closed: try the best-looking candidate
+	end
+
+	-- the window is closed and no trusted data source is known (or it came back empty): open it out of sight
+	local hidden = silentInventoryRead()
+	if next(hidden) then
+		if not (inventorySource and inventorySource.verified) then
+			task.spawn(calibrateInventory, hidden)
+		end
+		return hidden, "hidden menu"
+	end
+
+	-- last resort: a data location that was only guessed from names, never checked against the window
+	if inventorySource and not inventorySource.trusted then
+		local entries = readSource(inventorySource)
+		if entries and next(entries) then return entries, "data (unverified)" end
+	end
+
+	if not inventorySource and not inventoryCalibrating then
+		-- nothing learned yet and nothing could be read: look for the best-looking candidate for next time
 		inventoryCalibrating = true
 		task.spawn(function()
 			pcall(function()
@@ -4488,7 +4640,7 @@ function getInventory()
 
 	if not inventoryWarned then
 		inventoryWarned = true
-		invNotify("Can't read your stash with the inventory closed yet. Open your inventory once and Auto Sell will learn where the game keeps it.")
+		invNotify("Couldn't read your stash with the inventory closed. Open your inventory and check Auto Sell again, and tell me if it keeps happening.")
 	end
 	return {}, "none"
 end
