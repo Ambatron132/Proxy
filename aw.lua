@@ -118,6 +118,11 @@ local autoBlock = {
 	hold = false,     -- also hold the block key (F) while idle with a mob near
 	idleOnly = true,  -- only act when you haven't attacked for `quiet` seconds; off = act even while attacking
 	quiet = 0.35,     -- seconds without an attack before it counts as idle
+	reactive = true,  -- block enemy attacks as they land, even while you are attacking
+	timing = 0.45,    -- fraction of an enemy swing at which its hit lands
+	holdTime = 0.5,   -- seconds the block is held around each incoming hit
+	blocking = false, -- true while an incoming hit is being blocked (your swings and skills wait)
+	idleHold = false, -- set by the idle loop: hold the key because you are idle with a mob near
 	holding = false,
 	lastAttack = 0,   -- os.clock() of the last swing or skill, set by attackMob / the skill code
 }
@@ -1735,6 +1740,9 @@ local function attackMob(mobInfo)
 	local toolActivated = toolServiceRF:WaitForChild("ToolActivated")
 	local args = { "Weapon" }
 
+	-- an incoming hit is being blocked: a swing now would only be swallowed (or drop the block)
+	if autoBlock.blocking and autoBlock.reactive then return end
+
 	autoBlock.lastAttack = os.clock()
 	pcall(function()
 		toolActivated:InvokeServer(unpack(args))
@@ -1876,6 +1884,7 @@ local function waitTracksEnded(tracks, maxTime, isActive)
 end
 
 local function nextReadySkill()
+	if autoBlock.blocking and autoBlock.reactive then return nil end
 	local now = tick()
 	for _, skill in ipairs(auraSkills) do
 		if skill.enabled and now - skill.last >= skill.cooldown + SKILL_MARGIN then
@@ -2091,126 +2100,280 @@ MainFarmTab:CreateToggle({
 	end,
 })
 
--- AUTO BLOCK (while idle)
--- Taken from NexaHub: whenever a mob is within range and nothing has been swung for a moment, the weapon is
--- put in your hand so you're ready to block. It stands down while you or a farm is attacking, while the ore
--- farm runs (which keeps the pickaxe in hand) and while a potion is being drunk.
--- "Hold Block Key (F)" additionally holds the block key while it is idle with a mob near, and lets go the
--- moment an attack starts or the mob is gone. Block needs the weapon out (and Shift-Lock on in the game).
+-- AUTO BLOCK
+-- Two parts, both from the idea in NexaHub:
+--  * While idle: when a mob is within range and you haven't attacked for a moment, the weapon is put in your
+--    hand (and, if "Hold Block Key" is on, F is held) so you're ready to block.
+--  * Block incoming hits, even while attacking: it watches the mobs near you, and when one starts an attack
+--    animation it holds the block key (F) around the moment the hit lands, then lets go so you go back to
+--    swinging. Your own swings and skills wait while the block is up, because a swing would only cancel it.
+--    The block opens a little before the estimated hit (earlier by your ping) and stays up for "Block Hold".
+-- Block needs the weapon out and Shift-Lock on in the game. It stands down while the ore farm runs (which keeps
+-- the pickaxe in hand) and while a potion is being drunk.
 do
-local function mobNearForBlock()
-	local living = workspace:FindFirstChild("Living")
-	local hrp = getHumanoidRootPart()
-	if not (living and hrp) then return false end
+	local Stats = game:GetService("Stats")
 
-	local filter = {}
-	for _, name in ipairs(mobFarm.selectedMobs or {}) do filter[name] = true end
-	local useFilter = next(filter) ~= nil
+	local ENEMY_SKIP_WORDS = {
+		"idle", "walk", "run", "death", "die", "dead", "hurt", "stun", "spawn", "emote",
+		"jump", "fall", "land", "flinch", "stagger", "block", "hitreact", "gethit", "takedamage",
+	}
+	local ENEMY_ATTACK_WORDS = {
+		"attack", "swing", "slash", "slam", "smash", "strike", "punch", "stab", "chop", "bite",
+		"claw", "lunge", "charge", "combo", "swipe", "overhead", "cleave", "hit", "m1", "light", "heavy",
+	}
+	local ENEMY_ACTION_PRIORITY = {
+		[Enum.AnimationPriority.Action] = true,
+		[Enum.AnimationPriority.Action2] = true,
+		[Enum.AnimationPriority.Action3] = true,
+		[Enum.AnimationPriority.Action4] = true,
+	}
 
-	for _, model in ipairs(living:GetChildren()) do
-		if model:IsA("Model") and model ~= LocalPlayer.Character
-			and not Players:GetPlayerFromCharacter(model) and model:GetAttribute("IsNpc") ~= false
-			and not isMobDead(model) then
-			local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("HRP")
-			local hum = model:FindFirstChildOfClass("Humanoid")
-			if root and root:IsA("BasePart") and (not hum or hum.Health > 0)
-				and (not useFilter or filter[normalizeMobName(model.Name)]) then
-				if (root.Position - hrp.Position).Magnitude <= autoBlock.range then
-					return true
+	local function hasAnyWord(text, words)
+		for _, w in ipairs(words) do
+			if text:find(w, 1, true) then return true end
+		end
+		return false
+	end
+
+	-- a one-shot attack-looking animation on an enemy
+	local function isEnemyAttack(track)
+		if track.Looped then return false end
+		local anim = track.Animation
+		local name = string.lower(track.Name .. " " .. (anim and anim.Name or ""))
+		if hasAnyWord(name, ENEMY_SKIP_WORDS) then return false end
+		if hasAnyWord(name, ENEMY_ATTACK_WORDS) then return true end
+		return ENEMY_ACTION_PRIORITY[track.Priority] == true
+	end
+
+	local function rtt()
+		local ok, value = pcall(function()
+			return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+		end)
+		if ok and type(value) == "number" then return math.clamp(value / 1000, 0, 0.5) end
+		return 0
+	end
+
+	local function mobFilter()
+		local filter = {}
+		for _, name in ipairs(mobFarm.selectedMobs or {}) do filter[name] = true end
+		return filter, next(filter) ~= nil
+	end
+
+	local function isThreat(model, filter, useFilter)
+		if not (model:IsA("Model") and model ~= LocalPlayer.Character) then return nil end
+		if Players:GetPlayerFromCharacter(model) or model:GetAttribute("IsNpc") == false or isMobDead(model) then
+			return nil
+		end
+		local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("HRP")
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		if not (root and root:IsA("BasePart")) or (hum and hum.Health <= 0) then return nil end
+		if useFilter and not filter[normalizeMobName(model.Name)] then return nil end
+		return root
+	end
+
+	local function mobNearForBlock()
+		local living = workspace:FindFirstChild("Living")
+		local hrp = getHumanoidRootPart()
+		if not (living and hrp) then return false end
+		local filter, useFilter = mobFilter()
+		for _, model in ipairs(living:GetChildren()) do
+			local root = isThreat(model, filter, useFilter)
+			if root and (root.Position - hrp.Position).Magnitude <= autoBlock.range then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function setBlockKey(down)
+		if autoBlock.holding == down then return end
+		autoBlock.holding = down
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(down, Enum.KeyCode.F, false, game)
+		end)
+	end
+
+	local animatorCache = setmetatable({}, { __mode = "k" })
+	local playingByModel = setmetatable({}, { __mode = "k" })
+	local windows = {} -- { from, to, track } block windows, one per incoming attack
+
+	local function scheduleBlock(track)
+		local now = os.clock()
+		local speed = track.Speed > 0 and track.Speed or 1
+		local hitIn = (track.Length * autoBlock.timing - track.TimePosition) / speed
+		local from = now + hitIn - rtt() - 0.1
+		if from < now then from = now end
+		table.insert(windows, { from = from, to = from + autoBlock.holdTime + 0.1, track = track })
+	end
+
+	local function scanEnemyAttacks()
+		local living = workspace:FindFirstChild("Living")
+		local hrp = getHumanoidRootPart()
+		if not (living and hrp) then return end
+		local filter, useFilter = mobFilter()
+
+		for _, model in ipairs(living:GetChildren()) do
+			local root = isThreat(model, filter, useFilter)
+			if root and (root.Position - hrp.Position).Magnitude <= autoBlock.range + 10 then
+				local animator = animatorCache[model]
+				if not (animator and animator.Parent) then
+					animator = model:FindFirstChildWhichIsA("Animator", true)
+					animatorCache[model] = animator
+				end
+				if animator then
+					local previous = playingByModel[model] or {}
+					local current = {}
+					for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+						current[track] = true
+						if not previous[track] and isEnemyAttack(track)
+							and (root.Position - hrp.Position).Magnitude <= autoBlock.range then
+							scheduleBlock(track)
+						end
+					end
+					playingByModel[model] = current
 				end
 			end
 		end
 	end
-	return false
-end
 
-local function setBlockKey(down)
-	if autoBlock.holding == down then return end
-	autoBlock.holding = down
-	pcall(function()
-		VirtualInputManager:SendKeyEvent(down, Enum.KeyCode.F, false, game)
-	end)
-end
-
-local function autoBlockLoop()
-	if autoBlock.running then return end
-	autoBlock.running = true
-	while autoBlock.enabled and not unloadState.unloaded do
-		task.wait(0.2)
-		local idle = (not autoBlock.idleOnly) or os.clock() >= autoBlock.lastAttack + autoBlock.quiet
+	-- one place decides the state of the block key, every frame
+	local blockConn
+	local function stepBlock()
 		local standDown = oreFarm.enabled or potionState.drinking
-		if idle and not standDown and mobNearForBlock() then
-			ensureWeaponEquipped()
-			setBlockKey(autoBlock.hold)
-		else
-			setBlockKey(false)
+		local now = os.clock()
+
+		if autoBlock.reactive and not standDown then
+			pcall(scanEnemyAttacks)
 		end
+
+		local active = false
+		for i = #windows, 1, -1 do
+			local w = windows[i]
+			if now > w.to or (now < w.from and not w.track.IsPlaying) then
+				table.remove(windows, i)
+			elseif now >= w.from then
+				active = true
+			end
+		end
+		if standDown or not autoBlock.reactive then active = false end
+
+		autoBlock.blocking = active
+		setBlockKey(active or (autoBlock.idleHold and not standDown))
 	end
-	setBlockKey(false)
-	autoBlock.running = false
-end
-onUnload(function()
-	autoBlock.enabled = false
-	setBlockKey(false)
-end)
 
-MainFarmTab:CreateSection("Auto Block")
-
-MainFarmTab:CreateToggle({
-	Name = "Auto Block (While Idle)",
-	CurrentValue = false,
-	Flag = "Forge_AutoBlock",
-	Callback = function(v)
-		autoBlock.enabled = v and true or false
-		if autoBlock.enabled then
-			task.spawn(autoBlockLoop)
+	local function autoBlockLoop()
+		if autoBlock.running then return end
+		autoBlock.running = true
+		blockConn = RunService.Heartbeat:Connect(stepBlock)
+		while autoBlock.enabled and not unloadState.unloaded do
+			task.wait(0.2)
+			local idle = (not autoBlock.idleOnly) or os.clock() >= autoBlock.lastAttack + autoBlock.quiet
+			local standDown = oreFarm.enabled or potionState.drinking
+			local near = (not standDown) and mobNearForBlock()
+			if near and (idle or autoBlock.blocking) then
+				ensureWeaponEquipped()
+			end
+			-- hold the key for idling (the incoming-hit blocks are handled every frame in stepBlock)
+			autoBlock.idleHold = autoBlock.hold and idle and near
 		end
-	end,
-})
+		if blockConn then blockConn:Disconnect() blockConn = nil end
+		table.clear(windows)
+		autoBlock.blocking = false
+		autoBlock.idleHold = false
+		setBlockKey(false)
+		autoBlock.running = false
+	end
+	onUnload(function()
+		autoBlock.enabled = false
+	end)
 
-MainFarmTab:CreateSlider({
-	Name = "Auto Block Range (studs)",
-	Range = { 5, 40 },
-	Increment = 1,
-	Suffix = " studs",
-	CurrentValue = autoBlock.range,
-	Flag = "Forge_AutoBlockRange",
-	Callback = function(value)
-		autoBlock.range = value
-	end,
-})
+	MainFarmTab:CreateSection("Auto Block")
 
-MainFarmTab:CreateToggle({
-	Name = "Only While Idle",
-	CurrentValue = true,
-	Flag = "Forge_AutoBlockIdleOnly",
-	Callback = function(v)
-		autoBlock.idleOnly = v and true or false
-	end,
-})
+	MainFarmTab:CreateToggle({
+		Name = "Auto Block",
+		CurrentValue = false,
+		Flag = "Forge_AutoBlock",
+		Callback = function(v)
+			autoBlock.enabled = v and true or false
+			if autoBlock.enabled then
+				task.spawn(autoBlockLoop)
+			end
+		end,
+	})
 
-MainFarmTab:CreateSlider({
-	Name = "Idle Delay (s)",
-	Range = { 0, 1 },
-	Increment = 0.05,
-	Suffix = "s",
-	CurrentValue = autoBlock.quiet,
-	Flag = "Forge_AutoBlockQuiet",
-	Callback = function(value)
-		autoBlock.quiet = value
-	end,
-})
+	MainFarmTab:CreateToggle({
+		Name = "Block Enemy Hits (even while attacking)",
+		CurrentValue = true,
+		Flag = "Forge_AutoBlockReactive",
+		Callback = function(v)
+			autoBlock.reactive = v and true or false
+		end,
+	})
 
-MainFarmTab:CreateToggle({
-	Name = "Hold Block Key (F) While Idle",
-	CurrentValue = false,
-	Flag = "Forge_AutoBlockHold",
-	Callback = function(v)
-		autoBlock.hold = v and true or false
-		if not autoBlock.hold then setBlockKey(false) end
-	end,
-})
+	MainFarmTab:CreateSlider({
+		Name = "Block Timing (% of enemy swing)",
+		Range = { 10, 100 },
+		Increment = 5,
+		CurrentValue = autoBlock.timing * 100,
+		Flag = "Forge_AutoBlockTiming",
+		Callback = function(value)
+			autoBlock.timing = value / 100
+		end,
+	})
 
+	MainFarmTab:CreateSlider({
+		Name = "Block Hold (s)",
+		Range = { 0.2, 1.5 },
+		Increment = 0.1,
+		Suffix = "s",
+		CurrentValue = autoBlock.holdTime,
+		Flag = "Forge_AutoBlockHold_Time",
+		Callback = function(value)
+			autoBlock.holdTime = value
+		end,
+	})
+
+	MainFarmTab:CreateSlider({
+		Name = "Auto Block Range (studs)",
+		Range = { 5, 40 },
+		Increment = 1,
+		Suffix = " studs",
+		CurrentValue = autoBlock.range,
+		Flag = "Forge_AutoBlockRange",
+		Callback = function(value)
+			autoBlock.range = value
+		end,
+	})
+
+	MainFarmTab:CreateToggle({
+		Name = "Only While Idle",
+		CurrentValue = true,
+		Flag = "Forge_AutoBlockIdleOnly",
+		Callback = function(v)
+			autoBlock.idleOnly = v and true or false
+		end,
+	})
+
+	MainFarmTab:CreateSlider({
+		Name = "Idle Delay (s)",
+		Range = { 0, 1 },
+		Increment = 0.05,
+		Suffix = "s",
+		CurrentValue = autoBlock.quiet,
+		Flag = "Forge_AutoBlockQuiet",
+		Callback = function(value)
+			autoBlock.quiet = value
+		end,
+	})
+
+	MainFarmTab:CreateToggle({
+		Name = "Hold Block Key (F) While Idle",
+		CurrentValue = false,
+		Flag = "Forge_AutoBlockHold",
+		Callback = function(v)
+			autoBlock.hold = v and true or false
+		end,
+	})
 end
 
 -- Kill Aura: hits any living mob inside the range around the player (no pathing, no teleport)
