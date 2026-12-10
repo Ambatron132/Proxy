@@ -89,6 +89,7 @@ local oreFarm = {
 	tweenSpeed = 40,
 	selectedRockTypes = {},
 	selectedOreTypes = {},
+	keepMiningNoOreRockTypes = {}, -- rock types that override the selected-ore filter
 	rocksESPEnabled = false,
 	pickaxeName = "?",
 	pickaxeDamage = 0,
@@ -97,7 +98,7 @@ local oreFarm = {
 	scanDistance = 300,
 	showPath = true,
 	skipOccupied = true,
-	skipUnselectedOre = true, -- skip a rock whose showing ores include none of the selected ones
+	skipUnselectedOre = true, -- skip a rock whose Ore attributes contain none of the selected ores
 	occupiedWindow = 3, -- seconds a rock stays "taken" after another player last damaged it
 }
 
@@ -225,6 +226,7 @@ local function listToSet(list)
 end
 
 local RockTypeDropdown
+local NoOreRockTypeDropdown
 
 local function RefreshRockOptions()
 	rockOptions = buildRockOptions()
@@ -238,6 +240,18 @@ local function RefreshRockOptions()
 		RockTypeDropdown:Set({
 			Options = rockOptions,
 			CurrentOption = oreFarm.selectedRockTypes,
+		})
+	end
+	if NoOreRockTypeDropdown then
+		local validNoOreTypes = {}
+		local available = listToSet(rockOptions)
+		for _, name in ipairs(oreFarm.keepMiningNoOreRockTypes) do
+			if available[name] then table.insert(validNoOreTypes, name) end
+		end
+		oreFarm.keepMiningNoOreRockTypes = validNoOreTypes
+		NoOreRockTypeDropdown:Set({
+			Options = rockOptions,
+			CurrentOption = oreFarm.keepMiningNoOreRockTypes,
 		})
 	end
 end
@@ -275,8 +289,21 @@ MainFarmTab:CreateDropdown({
 	end,
 })
 
+NoOreRockTypeDropdown = MainFarmTab:CreateDropdown({
+	Name = "Keep Mining These Rocks If Ore Is Unknown",
+	Options = rockOptions,
+	MultipleOptions = true,
+	CurrentOption = oreFarm.keepMiningNoOreRockTypes,
+	Flag = "Forge_KeepMiningNoOreRockTypes",
+	Callback = function(opts)
+		if type(opts) == "table" then
+			oreFarm.keepMiningNoOreRockTypes = opts
+		end
+	end,
+})
+
 MainFarmTab:CreateToggle({
-	Name = "Skip Rocks Showing Unselected Ore",
+	Name = "Skip Rocks Without Selected Ore",
 	CurrentValue = true,
 	Flag = "Forge_SkipUnselectedOre",
 	Callback = function(v)
@@ -583,8 +610,7 @@ local function collectAllRocks(maxDist, origin)
 	return result
 end
 
--- A rock counts as taken only when another player is actually mining it - standing close is not enough.
--- Two signals:
+-- Detect rocks another player is actively mining. Signals:
 --   1. its Health dropped recently and the drop wasn't ours (our own swings are marked in ourHitAt)
 --   2. a player holding a tool is swinging at it right now (swing animation, facing it, within reach)
 local OCCUPIED_REACH = 12   -- studs beyond the rock's edge a miner can stand
@@ -594,7 +620,6 @@ local SWING_MEMORY = 1.5    -- seconds a player counts as "swinging" after their
 local ourHitAt = setmetatable({}, { __mode = "k" })         -- [rockModel] = clock of our last pickaxe swing
 local rockHealthTrack = setmetatable({}, { __mode = "k" })  -- [rockModel] = { value, otherDropAt }
 local swingAt = setmetatable({}, { __mode = "k" })          -- [player] = clock of their last swing animation
-local playingPrev = setmetatable({}, { __mode = "k" })      -- [player] = { [track] = true }
 
 local SWING_SKIP = { "idle", "walk", "run", "jump", "fall", "climb", "swim", "sit", "emote", "dance", "wave", "land", "sprint" }
 local SWING_WORDS = { "mine", "mining", "pick", "swing", "hit", "attack", "slash", "tool", "strike", "chop" }
@@ -636,7 +661,8 @@ local function sampleOccupancy()
 	local hrp = getHumanoidRootPart()
 
 	if hrp then
-		for _, info in ipairs(collectAllRocks(200, hrp.Position)) do
+		local sampleDistance = math.max(200, tonumber(oreFarm.scanDistance) or 500)
+		for _, info in ipairs(collectAllRocks(sampleDistance, hrp.Position)) do
 			local h = getRockHealthValue(info.model)
 			if h then
 				local t = rockHealthTrack[info.model]
@@ -659,15 +685,12 @@ local function sampleOccupancy()
 		if plr ~= LocalPlayer and plr.Character then
 			local animator = plr.Character:FindFirstChildWhichIsA("Animator", true)
 			if animator then
-				local previous = playingPrev[plr] or {}
-				local current = {}
 				for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-					current[track] = true
-					if not previous[track] and isSwingTrack(track) then
+					-- Refresh while the swing is playing; reused animation tracks may not be new.
+					if isSwingTrack(track) then
 						swingAt[plr] = now
 					end
 				end
-				playingPrev[plr] = current
 			end
 		end
 	end
@@ -695,23 +718,27 @@ local function isRockOccupied(rockInfo)
 		return true
 	end
 
-	-- 2. someone is swinging at it right now
+	-- 2. a nearby player with a tool/swing is facing it within mining reach
 	local radius
 	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and swingAt[plr] and now - swingAt[plr] <= SWING_MEMORY then
+		if plr ~= LocalPlayer then
 			local char = plr.Character
 			local hrp = char and char:FindFirstChild("HumanoidRootPart")
-			if hrp and char:FindFirstChildOfClass("Tool") then
+			local tool = char and char:FindFirstChildOfClass("Tool")
+			local recentSwing = swingAt[plr] and now - swingAt[plr] <= SWING_MEMORY
+			local toolName = tool and string.lower(tostring(tool.Name) .. " " .. tostring(tool.ToolTip or "")) or ""
+			local hasPickaxe = tool and (toolName:find("pick", 1, true) or toolName:find("mine", 1, true))
+			if hrp and tool and (recentSwing or hasPickaxe) then
 				radius = radius or rockRadius(rockInfo)
 				local dx = core.Position.X - hrp.Position.X
 				local dz = core.Position.Z - hrp.Position.Z
 				local flat = math.sqrt(dx * dx + dz * dz)
 				local dy = math.abs(hrp.Position.Y - core.Position.Y)
-				if flat <= radius + OCCUPIED_REACH and dy <= 15 then
+				if flat <= radius + OCCUPIED_REACH and dy <= 18 then
 					local look = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
 					local to = Vector3.new(dx, 0, dz)
-					-- standing on top of the rock counts as facing it
-					if flat < 3 or (look.Magnitude > 0.01 and to.Magnitude > 0.01 and look.Unit:Dot(to.Unit) >= 0.7) then
+					-- A nearby player with a pickaxe facing the rock is likely mining even if their animation is not replicated.
+					if flat < 3 or (look.Magnitude > 0.01 and to.Magnitude > 0.01 and look.Unit:Dot(to.Unit) >= 0.55) then
 						return true
 					end
 				end
@@ -721,8 +748,8 @@ local function isRockOccupied(rockInfo)
 	return false
 end
 
--- Set further down, once the ore helpers exist: true when a rock already shows ore and none of it is selected
-local rockShowsOnlyUnselectedOre
+-- Assigned below after the ore helpers exist.
+local rockIsAllowedByOreFilter
 
 -- Get nearest rock, excluding blacklisted ones
 local function getNearestRock(filteredRockTypes, blacklist)
@@ -742,10 +769,10 @@ local function getNearestRock(filteredRockTypes, blacklist)
 	for _, info in ipairs(allRocks) do
 		-- Skip blacklisted rocks
 		if not blacklist[info.model] then
-			if filteredRockTypes[info.rockType] then
+			if rockIsAllowedByOreFilter
+				and rockIsAllowedByOreFilter(info, filteredRockTypes[info.rockType]) then
 				local req = tonumber(info.requiredDamage)
-				if (not req or currentDmg >= req) and not isRockOccupied(info)
-					and not (rockShowsOnlyUnselectedOre and rockShowsOnlyUnselectedOre(info.model)) then
+				if (not req or currentDmg >= req) and not isRockOccupied(info) then
 					local dist = (info.core.Position - hrp.Position).Magnitude
 					if dist < bestDist then
 						bestDist = dist
@@ -1070,9 +1097,8 @@ local function walkToRock(rockInfo)
 end
 
 -- Ore detection inside a rock model
--- An ore counts as showing when its part (or any part inside it) isn't hidden. Ore that exists in the rock but
--- hasn't been revealed yet (fully transparent or zero-sized) doesn't count, so it can't make the farm keep
--- mining a rock whose visible ore is the wrong one.
+-- `onlyShowing` is available for visual checks, but selection filtering uses all Ore attributes so a rock
+-- with no selected ore can be skipped before walking to it or mining it.
 local function isOreShowing(inst)
 	local function partShows(part)
 		return part.Transparency < 0.95 and part.Size.Magnitude > 0.05
@@ -1092,9 +1118,16 @@ end
 
 local function getOreNamesForRock(rockModel, onlyShowing)
 	local names = {}
-	local rockFolder = rockModel:FindFirstChild("Rock")
-	if not rockFolder then return names end
-	for _, inst in ipairs(rockFolder:GetDescendants()) do
+	if not rockModel then return names end
+
+	-- Ore attributes are attached to rock model children in the current game hierarchy;
+	-- scan the whole model instead of requiring a child named "Rock".
+	local instances = { rockModel }
+	for _, inst in ipairs(rockModel:GetDescendants()) do
+		table.insert(instances, inst)
+	end
+
+	for _, inst in ipairs(instances) do
 		local oreNameAttr = inst:GetAttribute("Ore")
 		if oreNameAttr then
 			local oreName = tostring(oreNameAttr)
@@ -1123,12 +1156,53 @@ local function rockHasAnyOre(oreNames)
 	return false
 end
 
--- Used by getNearestRock: a rock already showing ore that isn't selected isn't worth walking to
-rockShowsOnlyUnselectedOre = function(rockModel)
-	if not oreFarm.skipUnselectedOre then return false end
-	local shown = getOreNamesForRock(rockModel, true)
-	if not rockHasAnyOre(shown) then return false end
-	return not hasDesiredOre(shown, listToSet(oreFarm.selectedOreTypes))
+local function normalizeRockTypeName(value)
+	return string.lower(tostring(value or "")):gsub("[^%w]", "")
+end
+
+local function isKeepMiningOreOverride(rockInfo)
+	local selected = {}
+	for _, selectedType in ipairs(oreFarm.keepMiningNoOreRockTypes) do
+		selected[normalizeRockTypeName(selectedType)] = true
+	end
+
+	local candidates = {}
+	if type(rockInfo) == "table" then
+		table.insert(candidates, rockInfo.rockType)
+		local model = rockInfo.model
+		if model then
+			table.insert(candidates, model.Name)
+			table.insert(candidates, model:GetAttribute("RockType"))
+			local visual = rockInfo.visual or model:FindFirstChild("Boulder") or model:FindFirstChild("Rock")
+			if visual then
+				table.insert(candidates, visual.Name)
+				table.insert(candidates, visual:GetAttribute("RockType"))
+			end
+		end
+	else
+		table.insert(candidates, rockInfo)
+	end
+
+	for _, candidate in ipairs(candidates) do
+		local normalized = normalizeRockTypeName(candidate)
+		if normalized ~= "" and selected[normalized] then
+			return true
+		end
+	end
+	return false
+end
+
+-- The primary rock filter remains intact; the separate list adds unknown-ore rock types.
+rockIsAllowedByOreFilter = function(rockInfo, selectedNormally)
+	-- The dedicated list is an explicit override: include these rock types even when their ore is unselected.
+	if isKeepMiningOreOverride(rockInfo) then return true end
+
+	local oresInRock = getOreNamesForRock(rockInfo.model, false)
+	if not rockHasAnyOre(oresInRock) then
+		return selectedNormally == true
+	end
+	if not oreFarm.skipUnselectedOre then return selectedNormally == true end
+	return selectedNormally == true and hasDesiredOre(oresInRock, listToSet(oreFarm.selectedOreTypes))
 end
 
 -- Weak point (Critical Mining): a glowing spot that shows up on a rock while it's being mined.
@@ -1144,10 +1218,8 @@ local function instancePosition(inst)
 		if adornee then return instancePosition(adornee) end
 	end
 	local par = inst.Parent
-	if par then
-		if par:IsA("BasePart") then return par.Position end
-		if par:IsA("Attachment") then return par.WorldPosition end
-	end
+	if par and par:IsA("BasePart") then return par.Position end
+	if par and par:IsA("Attachment") then return par.WorldPosition end
 	return nil
 end
 
@@ -1202,8 +1274,18 @@ local function mineRock(rockInfo, desiredOres)
 	local desiredSet = listToSet(desiredOres)
 	local maxTime = tonumber(oreFarm.maxRockTime) or 4
 	local pausedByAura = false
-	
-	while oreFarm.enabled and rockModel.Parent and tick() - startTick < maxTime do
+	while oreFarm.enabled and rockModel.Parent do
+		if tick() - startTick >= maxTime then
+			if isKeepMiningOreOverride(rockInfo) then
+				local currentOres = getOreNamesForRock(rockModel, false)
+				if hasDesiredOre(currentOres, desiredSet) then
+					-- A wanted ore appeared while we were waiting; give it a normal mining window.
+					startTick = tick()
+				end
+			else
+				break
+			end
+		end
 		if potionState.drinking then
 			-- a potion is being drunk: hold still, and don't let the wait count against the rock's time
 			startTick = startTick + 0.05
@@ -1240,10 +1322,12 @@ local function mineRock(rockInfo, desiredOres)
 
 		faceRock(rockInfo, getWeakPointPosition(rockModel))
 
-		local oreNames = getOreNamesForRock(rockModel, true)
+		local oreNames = getOreNamesForRock(rockModel, false)
 		if rockHasAnyOre(oreNames) then
-			if hasDesiredOre(oreNames, desiredSet) or not oreFarm.skipUnselectedOre then
-				-- Good ore (or skipping is switched off), keep mining
+			if hasDesiredOre(oreNames, desiredSet)
+				or not oreFarm.skipUnselectedOre
+				or isKeepMiningOreOverride(rockInfo) then
+				-- Selected ores match, filtering is disabled, or this rock type is in the keep-mining override.
 				ourHitAt[rockModel] = os.clock()
 				pcall(function()
 					toolActivated:InvokeServer(unpack(args))
@@ -1252,14 +1336,14 @@ local function mineRock(rockInfo, desiredOres)
 					return "destroyed"
 				end
 			else
-				-- Ore is showing and none of it is selected: stop mining this rock
+				-- No selected ore is assigned to this rock: stop mining it
 				local shown = {}
 				for name in pairs(oreNames) do table.insert(shown, name) end
-				print("[Forge] Skipping rock, showing: " .. table.concat(shown, ", "))
+				print("[Forge] Skipping rock without selected ore: " .. table.concat(shown, ", "))
 				return "switch"
 			end
 		else
-			-- No ores visible yet, keep mining
+			-- No Ore attribute yet: keep mining; selected special rock types can continue past maxRockTime.
 			ourHitAt[rockModel] = os.clock()
 			pcall(function()
 				toolActivated:InvokeServer(unpack(args))
@@ -1393,7 +1477,7 @@ local function ensureESPForRock(rockInfo)
 	label.TextScaled = true
 	label.Font = Enum.Font.GothamBold
 	label.Parent = bg
-	
+
 	-- Distance label
 	local distLabel = Instance.new("TextLabel")
 	distLabel.Size = UDim2.new(1, -10, 0.3, 0)
@@ -4155,13 +4239,13 @@ do
 	end)
 	if ok and type(arr) == "table" then
 		for _, name in ipairs(arr) do
-			if type(name) == "string" then
+			if type(name) == "string" and name ~= "" then
 				table.insert(oreOptions, name)
 			end
 		end
 	else
 		for name in pairs(Ore) do
-			if type(name) == "string" then
+			if type(name) == "string" and name ~= "" then
 				table.insert(oreOptions, name)
 			end
 		end
@@ -4170,188 +4254,360 @@ do
 end
 
 local AutoSellTab = Window:CreateTab("Auto Sell", 4483362458)
+local AutoSellStatus = AutoSellTab:CreateParagraph({
+	Title = "Auto Sell Status",
+	Content = "Idle",
+})
 
 local autoSell = {
 	enabled = false,
-	selectedOres = {},      -- From the static ore list
-	selectedInvItems = {},  -- From the dynamic inventory list
+	runId = 0,
+	selectedOres = {},
+	selectedInvItems = {},
 	interval = 10,
 	sellAmount = 100,
+	sellRemote = nil,
 }
 
--- Initial options for dynamic list
-local currentInvOptions = {"Click Refresh Inventory"}
+local lastAutoSellStatus
+local function setAutoSellStatus(message)
+	if message == lastAutoSellStatus then return end
+	lastAutoSellStatus = message
+	pcall(function()
+		AutoSellStatus:Set({
+			Title = "Auto Sell Status",
+			Content = message,
+		})
+	end)
+end
 
-local function getInventoryFromUI()
-	local inv = {}
-	local pg = LocalPlayer:FindFirstChild("PlayerGui")
-	if not pg then return inv end
-	
-	-- Specific path provided by user:
-	-- Menu.Frame.Frame.Menus.Stash.Background.[ItemName].Main.Quantity / .ItemName
-	local menu = pg:FindFirstChild("Menu")
-	local frame1 = menu and menu:FindFirstChild("Frame")
-	local frame2 = frame1 and frame1:FindFirstChild("Frame")
-	local menus = frame2 and frame2:FindFirstChild("Menus")
+local currentInvOptions = {"Open the stash, then refresh"}
+local InvDropdown
+
+local function getStashContainer()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	local menu = playerGui and playerGui:FindFirstChild("Menu")
+	local frame = menu and menu:FindFirstChild("Frame")
+	local innerFrame = frame and frame:FindFirstChild("Frame")
+	local menus = innerFrame and innerFrame:FindFirstChild("Menus")
 	local stash = menus and menus:FindFirstChild("Stash")
-	local container = stash and stash:FindFirstChild("Background")
-	
-	if not container then 
-		container = stash 
+	return stash and (stash:FindFirstChild("Background") or stash)
+end
+
+local function parseItemQuantity(text)
+	if type(text) ~= "string" then return 0 end
+	local numberText, suffix = text:match("([%d,%.]+)%s*([KkMm]?)")
+	if not numberText then return 0 end
+	local amount = tonumber((numberText:gsub(",", "")))
+	if not amount then return 0 end
+	if suffix == "k" or suffix == "K" then
+		amount = amount * 1000
+	elseif suffix == "m" or suffix == "M" then
+		amount = amount * 1000000
 	end
-	
-	if not container then
-		if autoSell.enabled then
-			print("[Forge] Debug: Could not find Stash UI at PlayerGui.Menu.Frame.Frame.Menus.Stash.Background")
+	return math.floor(amount)
+end
+
+local function addInventoryEntry(inventory, entries, name, quantity, saleKey)
+	name = tostring(name or "")
+	quantity = math.floor(tonumber(quantity) or 0)
+	if name == "" or quantity <= 0 then return end
+
+	inventory[name] = (inventory[name] or 0) + quantity
+	local key = tostring(saleKey or name)
+	local existing
+	for _, entry in ipairs(entries) do
+		if entry.key == key then
+			existing = entry
+			break
 		end
-		return inv 
 	end
-	
-	for _, itemFrame in ipairs(container:GetChildren()) do
-		local main = itemFrame:FindFirstChild("Main")
-		if main then
-			local nameLbl = main:FindFirstChild("ItemName")
-			local qtyLbl = main:FindFirstChild("Quantity")
-			
-			if nameLbl and qtyLbl and nameLbl:IsA("TextLabel") and qtyLbl:IsA("TextLabel") then
-				local name = nameLbl.Text
-				local qtyStr = qtyLbl.Text -- e.g. "x32"
-				local qty = tonumber(qtyStr:match("%d+")) or 0
-				
-				if name and name ~= "" and qty > 0 then
-					inv[name] = qty
+	if existing then
+		existing.quantity = existing.quantity + quantity
+	else
+		table.insert(entries, { name = name, key = key, quantity = quantity })
+	end
+end
+
+local function getInventoryFromServer()
+	local shared = ReplicatedStorage:FindFirstChild("Shared")
+	local packages = shared and shared:FindFirstChild("Packages")
+	local knit = packages and packages:FindFirstChild("Knit")
+	local services = knit and knit:FindFirstChild("Services")
+	local enhance = services and services:FindFirstChild("EnhanceService")
+	local rf = enhance and enhance:FindFirstChild("RF")
+	local getInventory = rf and rf:FindFirstChild("FindEquipmentByGUID")
+	if not (getInventory and getInventory:IsA("RemoteFunction")) then
+		return nil, nil, "Inventory service unavailable"
+	end
+
+	local ok, response = pcall(function()
+		return getInventory:InvokeServer()
+	end)
+	if not ok then
+		return nil, nil, "Inventory request failed: " .. tostring(response)
+	end
+
+	local rawInventory
+	if type(response) == "table" then
+		local replica = response.replica
+		local data = type(replica) == "table" and replica.Data
+		if type(data) == "table" then
+			rawInventory = data.Inventory
+		end
+	end
+	if type(rawInventory) ~= "table" then
+		return nil, nil, "Inventory response did not contain replica.Data.Inventory"
+	end
+
+	local inventory, entries = {}, {}
+	local function visit(node, keyHint)
+		if type(node) ~= "table" then return end
+
+		local itemName = (type(node.Id) == "string" and node.Id) or (type(node.Name) == "string" and node.Name)
+		local quantity = tonumber(node.Quantity or node.Amount or node.Count or node.Qty)
+		local guid = node.GUID or node.Guid or node.guid
+		if type(itemName) == "string" and itemName ~= "" then
+			addInventoryEntry(
+				inventory,
+				entries,
+				itemName,
+				quantity or 1,
+				guid or itemName
+			)
+			return
+		end
+
+		for key, value in pairs(node) do
+			if type(value) == "table" then
+				visit(value, key)
+			elseif type(key) == "string" then
+				local amount = tonumber(value)
+				if amount and amount > 0 then
+					addInventoryEntry(inventory, entries, key, amount, key)
 				end
 			end
 		end
 	end
-	
-	return inv
+	visit(rawInventory)
+
+	return inventory, entries, nil
 end
 
-local InvDropdown -- Forward declaration
+local function getInventoryFromUI()
+	local container = getStashContainer()
+	if not container then
+		return nil, nil, "Stash UI not found"
+	end
 
+	local inventory, entries = {}, {}
+	for _, itemFrame in ipairs(container:GetChildren()) do
+		local main = itemFrame:FindFirstChild("Main", true)
+		local nameLabel = main and main:FindFirstChild("ItemName", true)
+		local quantityLabel = main and main:FindFirstChild("Quantity", true)
+		if nameLabel and quantityLabel
+			and (nameLabel:IsA("TextLabel") or nameLabel:IsA("TextButton"))
+			and (quantityLabel:IsA("TextLabel") or quantityLabel:IsA("TextButton")) then
+			local name = tostring(nameLabel.Text or ""):match("^%s*(.-)%s*$")
+			local amount = parseItemQuantity(quantityLabel.Text)
+			addInventoryEntry(inventory, entries, name, amount, name)
+		end
+	end
+	return inventory, entries, nil
+end
+
+local function getInventorySnapshot()
+	local inventory, entries, serverError = getInventoryFromServer()
+	if inventory then
+		return inventory, entries, "server"
+	end
+
+	local uiInventory, uiEntries, uiError = getInventoryFromUI()
+	if uiInventory then
+		return uiInventory, uiEntries, "stash UI"
+	end
+	return nil, nil, serverError or uiError or "Inventory unavailable"
+end
 local function RefreshInventoryList()
-	local inv = getInventoryFromUI()
+	local inventory, entries, source = getInventorySnapshot()
+	if not inventory then
+		setAutoSellStatus(source)
+		return
+	end
+
 	local options = {}
-	for name, _ in pairs(inv) do
+	for name in pairs(inventory) do
 		table.insert(options, name)
 	end
 	table.sort(options)
-	
+
+	local available = {}
+	for _, name in ipairs(options) do
+		available[name] = true
+	end
+	local selected = {}
+	for _, name in ipairs(autoSell.selectedInvItems) do
+		if available[name] then
+			table.insert(selected, name)
+		end
+	end
+
 	if #options == 0 then
-		options = {"No items found (Open Stash)"}
+		options = {"No items found"}
+		autoSell.selectedInvItems = {}
+	else
+		autoSell.selectedInvItems = selected
 	end
-	
 	currentInvOptions = options
-	
+
 	if InvDropdown then
-		-- Use Refresh to update the list of options
-		InvDropdown:Refresh(currentInvOptions, {})
+		pcall(function()
+			InvDropdown:Refresh(currentInvOptions, autoSell.selectedInvItems)
+		end)
 	end
-	print("[Forge] Refreshed inventory list. Found " .. #options .. " items.")
+	setAutoSellStatus("Inventory refreshed (" .. source .. ")")
+end
+
+local function getSellRemote()
+	local remote = autoSell.sellRemote
+	if remote and remote.Parent then return remote end
+
+	local shared = ReplicatedStorage:FindFirstChild("Shared")
+	local packages = shared and shared:FindFirstChild("Packages")
+	local knit = packages and packages:FindFirstChild("Knit")
+	local services = knit and knit:FindFirstChild("Services")
+	local dialogue = services and services:FindFirstChild("DialogueService")
+	local remoteFolder = dialogue and dialogue:FindFirstChild("RF")
+	remote = remoteFolder and remoteFolder:FindFirstChild("RunCommand")
+
+	if remote and remote:IsA("RemoteFunction") then
+		autoSell.sellRemote = remote
+		return remote
+	end
+	return nil
 end
 
 local function performAutoSell()
-	local inv = getInventoryFromUI()
-	local basket = {}
-	local hasItems = false
-	
-	-- Combine selections from both dropdowns
-	local selectedSet = listToSet(autoSell.selectedOres)
-	local invSet = listToSet(autoSell.selectedInvItems)
-	
-	-- Helper to check if item is selected in either list
+	local inventory, inventoryEntries, source = getInventorySnapshot()
+	if not inventory then
+		setAutoSellStatus(source)
+		return
+	end
+
+	local selectedOres = listToSet(autoSell.selectedOres)
+	local selectedItems = listToSet(autoSell.selectedInvItems)
+	local oreSet = {}
+	for _, name in ipairs(oreOptions) do
+		oreSet[name] = true
+	end
+
 	local function isSelected(name)
-		if selectedSet[name] then return true end
-		if invSet[name] then return true end
-		-- Handle "Any" from ore list
-		if selectedSet["Any"] then
-			for _, v in ipairs(oreOptions) do
-				if v == name then return true end
+		return selectedItems[name] == true
+			or selectedOres[name] == true
+			or (selectedOres.Any == true and oreSet[name] == true)
+	end
+
+	local batchSize = math.floor(tonumber(autoSell.sellAmount) or 100)
+	batchSize = math.max(1, batchSize)
+	local basket = {}
+	local itemTypes = 0
+	local totalItems = 0
+
+	for _, entry in ipairs(inventoryEntries) do
+		if isSelected(entry.name) and entry.quantity > 0 then
+			local sellQuantity = math.min(entry.quantity, batchSize)
+			basket[entry.key] = (basket[entry.key] or 0) + sellQuantity
+			itemTypes = itemTypes + 1
+			totalItems = totalItems + sellQuantity
+		end
+	end
+
+	if itemTypes == 0 then
+		setAutoSellStatus("No selected items found in inventory")
+		return
+	end
+
+	local remote = getSellRemote()
+	if not remote then
+		setAutoSellStatus("Sell remote not found; retrying")
+		return
+	end
+
+	local ok, result = pcall(function()
+		return remote:InvokeServer("SellConfirm", { Basket = basket })
+	end)
+	if not ok then
+		setAutoSellStatus("Sell request failed: " .. tostring(result))
+		warn("[Forge] Auto Sell failed: " .. tostring(result))
+		return
+	end
+	if result == false then
+		setAutoSellStatus("Server rejected the sell request")
+		return
+	end
+
+	setAutoSellStatus(string.format(
+		"Sell request sent: %d items across %d types",
+		totalItems,
+		itemTypes
+	))
+end
+
+local function startAutoSell()
+	autoSell.runId = autoSell.runId + 1
+	local thisRun = autoSell.runId
+	autoSell.enabled = true
+
+	task.spawn(function()
+		while autoSell.enabled and thisRun == autoSell.runId do
+			local ok, err = pcall(performAutoSell)
+			if not ok then
+				setAutoSellStatus("Auto Sell error: " .. tostring(err))
+				warn("[Forge] Auto Sell error: " .. tostring(err))
+			end
+
+			local waitTime = math.max(5, tonumber(autoSell.interval) or 10)
+			local elapsed = 0
+			while elapsed < waitTime and autoSell.enabled and thisRun == autoSell.runId do
+				local step = math.min(0.25, waitTime - elapsed)
+				task.wait(step)
+				elapsed = elapsed + step
 			end
 		end
-		return false
-	end
-	
-	local batchSize = tonumber(autoSell.sellAmount) or 100
-	
-	for itemName, amount in pairs(inv) do
-		if isSelected(itemName) and amount > 0 then
-			local sellQty = math.min(amount, batchSize)
-			if sellQty > 0 then
-				basket[itemName] = sellQty
-				hasItems = true
-			end
-		end
-	end
-	
-	if hasItems then
-		local args = {
-			"SellConfirm",
-			{
-				Basket = basket
-			}
-		}
-		
-		print("[Forge] Attempting to sell:", HttpService:JSONEncode(basket))
-		
-		local rs = game:GetService("ReplicatedStorage")
-		local shared = rs:WaitForChild("Shared", 2)
-		local packages = shared and shared:WaitForChild("Packages", 2)
-		local knit = packages and packages:WaitForChild("Knit", 2)
-		local services = knit and knit:WaitForChild("Services", 2)
-		local dialogue = services and services:WaitForChild("DialogueService", 2)
-		local rf = dialogue and dialogue:WaitForChild("RF", 2)
-		local runCmd = rf and rf:WaitForChild("RunCommand", 2)
-			
-		if runCmd then
-			pcall(function()
-				runCmd:InvokeServer(unpack(args))
-				print("[Forge] Sell command sent!")
-			end)
-		else
-			warn("[Forge] Failed to find DialogueService RunCommand remote!")
-		end
-	end
+	end)
 end
 
 AutoSellTab:CreateToggle({
 	Name = "Enable Auto Sell",
 	CurrentValue = false,
 	Flag = "Forge_AutoSellEnabled",
-	Callback = function(v)
-		autoSell.enabled = v
-		if v then
-			task.spawn(function()
-				while autoSell.enabled do
-					performAutoSell()
-					task.wait(autoSell.interval or 10)
-				end
-			end)
+	Callback = function(enabled)
+		if enabled then
+			startAutoSell()
+		else
+			autoSell.enabled = false
+			autoSell.runId = autoSell.runId + 1
+			setAutoSellStatus("Stopped")
 		end
 	end,
 })
 
--- Dropdown 1: Pre-defined Ores
 AutoSellTab:CreateDropdown({
 	Name = "Ores to Auto Sell (Pre-select)",
 	Options = oreOptions,
 	MultipleOptions = true,
 	CurrentOption = autoSell.selectedOres,
 	Flag = "Forge_AutoSellOres",
-	Callback = function(opts)
-		if type(opts) == "table" then
-			autoSell.selectedOres = opts
+	Callback = function(options)
+		if type(options) == "table" then
+			autoSell.selectedOres = options
 		end
 	end,
 })
 
--- Dropdown 2: Dynamic Inventory
 AutoSellTab:CreateButton({
 	Name = "Refresh Inventory List",
-	Callback = function()
-		RefreshInventoryList()
-	end,
+	Callback = RefreshInventoryList,
 })
 
 InvDropdown = AutoSellTab:CreateDropdown({
@@ -4360,35 +4616,34 @@ InvDropdown = AutoSellTab:CreateDropdown({
 	MultipleOptions = true,
 	CurrentOption = {},
 	Flag = "Forge_AutoSellInvItems",
-	Callback = function(opts)
-		if type(opts) == "table" then
-			autoSell.selectedInvItems = opts
+	Callback = function(options)
+		if type(options) == "table" then
+			autoSell.selectedInvItems = options
 		end
 	end,
 })
 
 AutoSellTab:CreateSlider({
 	Name = "Sell Amount (Batch Size)",
-	Range = { 1, 1000 },
+	Range = {1, 1000},
 	Increment = 1,
 	CurrentValue = 100,
 	Flag = "Forge_AutoSellAmount",
-	Callback = function(v)
-		autoSell.sellAmount = v
+	Callback = function(value)
+		autoSell.sellAmount = math.max(1, math.floor(tonumber(value) or 100))
 	end,
 })
 
 AutoSellTab:CreateSlider({
 	Name = "Sell Interval (s)",
-	Range = { 5, 120 },
+	Range = {5, 120},
 	Increment = 5,
 	CurrentValue = 10,
 	Flag = "Forge_AutoSellInterval",
-	Callback = function(v)
-		autoSell.interval = v
+	Callback = function(value)
+		autoSell.interval = math.max(5, tonumber(value) or 10)
 	end,
 })
-
 local SettingsTab = Window:CreateTab("Settings", 4483362458)
 
 -- Anti-AFK (non-mouse) - default enabled
