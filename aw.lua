@@ -91,6 +91,12 @@ local oreFarm = {
 	selectedOreTypes = {},
 	keepMiningNoOreRockTypes = {}, -- rock types that override the selected-ore filter
 	rocksESPEnabled = false,
+	oreESPEnabled = false,
+	oreESPMaxDistance = 5000,
+	oreESPShowHP = true,
+	oreESPShowDistance = true,
+	oreESPShowHighlight = true,
+	oreESPRarityColors = true,
 	pickaxeName = "?",
 	pickaxeDamage = 0,
 	maxRockTime = 4,
@@ -1551,6 +1557,165 @@ local function updateRocksESP()
 	end
 end
 
+-- Ore ESP adapted from the supplied reference. It reuses the game's rock
+-- discovery/ore attribute helpers and displays rock tier, embedded ore, HP,
+-- and distance without scanning unrelated workspace models.
+local oreEspObjects = {}
+local oreEspRarityByRock = {
+	Pebble = "Common",
+	Rock = "Uncommon",
+	Boulder = "Epic",
+	["Lucky Block"] = "Legendary",
+}
+local oreEspRarityColors = {}
+do
+	local ok, rarityData = pcall(function()
+		return require(ReplicatedStorage.Shared.Data.Rarities)
+	end)
+	if ok and type(rarityData) == "table" then
+		for rarityName, rarityInfo in pairs(rarityData) do
+			local color = type(rarityInfo) == "table" and rarityInfo.Color
+			if typeof(color) == "Color3" then
+				oreEspRarityColors[rarityName] = color
+			elseif type(color) == "table" then
+				oreEspRarityColors[rarityName] = Color3.new(
+					type(color[1]) == "number" and color[1] or 0,
+					type(color[2]) == "number" and color[2] or 0,
+					type(color[3]) == "number" and color[3] or 0
+				)
+			end
+		end
+	end
+end
+
+local function clearOreESP()
+	for _, data in pairs(oreEspObjects) do
+		if data.highlight then pcall(function() data.highlight:Destroy() end) end
+		if data.billboard then pcall(function() data.billboard:Destroy() end) end
+	end
+	table.clear(oreEspObjects)
+end
+
+local function getOreESPRockColor(rockType)
+	if oreFarm.oreESPRarityColors then
+		local rarity = oreEspRarityByRock[tostring(rockType)]
+		if rarity and oreEspRarityColors[rarity] then
+			return oreEspRarityColors[rarity]
+		end
+	end
+	return Color3.fromRGB(255, 230, 150)
+end
+
+local function ensureOreESP(rockInfo)
+	local model = rockInfo.model
+	local core = rockInfo.core
+	if not (model and model.Parent and core and core:IsA("BasePart")) then return nil end
+
+	local data = oreEspObjects[model]
+	if data then return data end
+
+	local visual = rockInfo.visual or model
+	local highlight = Instance.new("Highlight")
+	highlight.Name = "ForgeOreESPHighlight"
+	highlight.Adornee = visual
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.FillTransparency = 0.75
+	highlight.OutlineTransparency = 0.1
+	highlight.Parent = workspace
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "ForgeOreESPLabel"
+	billboard.Size = UDim2.new(0, 220, 0, 42)
+	billboard.Adornee = core
+	billboard.AlwaysOnTop = true
+	billboard.MaxDistance = oreFarm.oreESPMaxDistance
+	billboard.StudsOffset = Vector3.new(0, 2.4, 0)
+	billboard.Parent = model
+
+	local label = Instance.new("TextLabel")
+	label.Name = "Text"
+	label.Size = UDim2.new(1, 0, 1, 0)
+	label.BackgroundTransparency = 1
+	label.TextStrokeTransparency = 0.35
+	label.TextStrokeColor3 = Color3.new(0, 0, 0)
+	label.Font = Enum.Font.GothamBold
+	label.TextScaled = true
+	label.TextWrapped = true
+	label.Parent = billboard
+
+	data = { highlight = highlight, billboard = billboard, label = label, core = core }
+	oreEspObjects[model] = data
+	return data
+end
+
+local function updateOreESP()
+	if not oreFarm.oreESPEnabled then
+		clearOreESP()
+		return
+	end
+
+	local hrp = getHumanoidRootPart()
+	if not hrp then return end
+	local maxDistance = math.max(50, tonumber(oreFarm.oreESPMaxDistance) or 5000)
+	local rocks = collectAllRocks(maxDistance, hrp.Position)
+	table.sort(rocks, function(a, b)
+			return (a.core.Position - hrp.Position).Magnitude < (b.core.Position - hrp.Position).Magnitude
+	end)
+
+	local active = {}
+	local limit = math.min(#rocks, 40)
+	for i = 1, limit do
+		local rockInfo = rocks[i]
+		local model = rockInfo.model
+		local hp = getRockHealthValue(model)
+		if hp and hp > 0 then
+			local oreNames = {}
+			for oreName in pairs(getOreNamesForRock(model, false)) do
+				table.insert(oreNames, oreName)
+			end
+			table.sort(oreNames)
+
+			-- Only show rocks that have a detected ore name. The label itself
+			-- starts with ore names, never the host rock's type.
+			if #oreNames > 0 then
+				local data = ensureOreESP(rockInfo)
+				if data then
+					active[model] = true
+					local color = getOreESPRockColor(rockInfo.rockType)
+					data.highlight.FillColor = color
+					data.highlight.OutlineColor = color
+					data.highlight.Enabled = oreFarm.oreESPShowHighlight
+					data.billboard.MaxDistance = maxDistance
+
+					local text = table.concat(oreNames, ", ")
+					if oreFarm.oreESPShowHP then
+						local maxHP = tonumber(model:GetAttribute("MaxHealth"))
+							or tonumber(rockInfo.visual and rockInfo.visual:GetAttribute("MaxHealth"))
+						if maxHP and maxHP > 0 then
+							text = text .. string.format("  %d / %d HP", math.ceil(hp), math.ceil(maxHP))
+						else
+							text = text .. string.format("  %d HP", math.ceil(hp))
+						end
+					end
+					if oreFarm.oreESPShowDistance then
+						text = text .. string.format("  [%.0f studs]", (data.core.Position - hrp.Position).Magnitude)
+					end
+					data.label.Text = text
+					data.label.TextColor3 = color
+				end
+			end
+		end
+	end
+
+	for model, data in pairs(oreEspObjects) do
+		if not active[model] then
+			if data.highlight then pcall(function() data.highlight:Destroy() end) end
+			if data.billboard then pcall(function() data.billboard:Destroy() end) end
+			oreEspObjects[model] = nil
+		end
+	end
+end
+
 MainFarmTab:CreateToggle({
 	Name = "Rocks ESP",
 	CurrentValue = false,
@@ -1562,6 +1727,70 @@ MainFarmTab:CreateToggle({
 		else
 			updateRocksESP()
 		end
+	end,
+})
+
+MainFarmTab:CreateSection("Ore ESP")
+
+MainFarmTab:CreateToggle({
+	Name = "Ore ESP",
+	CurrentValue = false,
+	Flag = "Forge_OreESP",
+	Callback = function(v)
+		oreFarm.oreESPEnabled = v and true or false
+		if not oreFarm.oreESPEnabled then
+			clearOreESP()
+		else
+			updateOreESP()
+		end
+	end,
+})
+
+MainFarmTab:CreateSlider({
+	Name = "Ore ESP Max Distance",
+	Range = {50, 5000},
+	Increment = 50,
+	Suffix = " studs",
+	CurrentValue = oreFarm.oreESPMaxDistance,
+	Flag = "Forge_OreESPMaxDistance",
+	Callback = function(value)
+		oreFarm.oreESPMaxDistance = value
+	end,
+})
+
+MainFarmTab:CreateToggle({
+	Name = "Ore ESP Show HP",
+	CurrentValue = oreFarm.oreESPShowHP,
+	Flag = "Forge_OreESPShowHP",
+	Callback = function(v)
+		oreFarm.oreESPShowHP = v and true or false
+	end,
+})
+
+MainFarmTab:CreateToggle({
+	Name = "Ore ESP Show Distance",
+	CurrentValue = oreFarm.oreESPShowDistance,
+	Flag = "Forge_OreESPShowDistance",
+	Callback = function(v)
+		oreFarm.oreESPShowDistance = v and true or false
+	end,
+})
+
+MainFarmTab:CreateToggle({
+	Name = "Ore ESP Show Highlight",
+	CurrentValue = oreFarm.oreESPShowHighlight,
+	Flag = "Forge_OreESPShowHighlight",
+	Callback = function(v)
+		oreFarm.oreESPShowHighlight = v and true or false
+	end,
+})
+
+MainFarmTab:CreateToggle({
+	Name = "Ore ESP Rarity Colors",
+	CurrentValue = oreFarm.oreESPRarityColors,
+	Flag = "Forge_OreESPRarityColors",
+	Callback = function(v)
+		oreFarm.oreESPRarityColors = v and true or false
 	end,
 })
 
@@ -2499,6 +2728,9 @@ task.spawn(function()
 	while not unloadState.unloaded do
 		if oreFarm.rocksESPEnabled then
 			updateRocksESP()
+		end
+		if oreFarm.oreESPEnabled then
+			updateOreESP()
 		end
 		if mobFarm.mobsESPEnabled then
 			updateMobsESP()
@@ -4264,7 +4496,7 @@ local autoSell = {
 	runId = 0,
 	selectedOres = {},
 	selectedInvItems = {},
-	interval = 10,
+	interval = 0,
 	sellAmount = 100,
 	sellRemote = nil,
 }
@@ -4566,7 +4798,7 @@ local function startAutoSell()
 				warn("[Forge] Auto Sell error: " .. tostring(err))
 			end
 
-			local waitTime = math.max(5, tonumber(autoSell.interval) or 10)
+			local waitTime = math.max(0, tonumber(autoSell.interval) or 10)
 			local elapsed = 0
 			while elapsed < waitTime and autoSell.enabled and thisRun == autoSell.runId do
 				local step = math.min(0.25, waitTime - elapsed)
@@ -4625,23 +4857,23 @@ InvDropdown = AutoSellTab:CreateDropdown({
 
 AutoSellTab:CreateSlider({
 	Name = "Sell Amount (Batch Size)",
-	Range = {1, 1000},
-	Increment = 1,
+	Range = {0, 1000},
+	Increment = 10,
 	CurrentValue = 100,
 	Flag = "Forge_AutoSellAmount",
 	Callback = function(value)
-		autoSell.sellAmount = math.max(1, math.floor(tonumber(value) or 100))
+		autoSell.sellAmount = math.max(0, math.floor(tonumber(value) or 100))
 	end,
 })
 
 AutoSellTab:CreateSlider({
 	Name = "Sell Interval (s)",
-	Range = {5, 120},
-	Increment = 5,
+	Range = {0, 120},
+	Increment = 1,
 	CurrentValue = 10,
 	Flag = "Forge_AutoSellInterval",
 	Callback = function(value)
-		autoSell.interval = math.max(5, tonumber(value) or 10)
+		autoSell.interval = math.max(0, tonumber(value) or 10)
 	end,
 })
 local SettingsTab = Window:CreateTab("Settings", 4483362458)
@@ -4786,6 +5018,7 @@ do
 		-- every loop re-checks these, so they wind down on their own
 		oreFarm.enabled = false
 		oreFarm.rocksESPEnabled = false
+		oreFarm.oreESPEnabled = false
 		mobFarm.enabled = false
 		mobFarm.mobsESPEnabled = false
 		killAura.enabled = false
@@ -4795,6 +5028,7 @@ do
 
 		-- drawings, held keys, render bindings
 		pcall(clearRocksESP)
+		pcall(clearOreESP)
 		pcall(clearMobsESP)
 		pcall(clearPathLine)
 		pcall(sprintOff)
