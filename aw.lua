@@ -2197,13 +2197,16 @@ end
 -- swing follows straight on. Returns true if a skill was cast.
 local function castAuraSkill(skill, target, isActive)
 	isActive = isActive or function() return killAura.enabled end
+	local function shouldCast()
+		return isActive() and skill.enabled
+	end
 	-- 1. no new swings; let the one in flight finish so it can't swallow the key press
-	waitActionIdle(0.6, 0, isActive)
+	if not waitActionIdle(0.6, 0, shouldCast) or not shouldCast() then return false end
 	skill.last = tick()
 
 	-- 2. press, and check frame by frame that a new action animation really started
 	for _ = 1, 3 do
-		if not isActive() then return false end
+		if not shouldCast() then return false end
 		faceTarget(target)
 		local before = playingActionTracks()
 		tapSkillKey(skill.key)
@@ -2212,6 +2215,7 @@ local function castAuraSkill(skill, target, isActive)
 		local didStart = false
 		local deadline = tick() + 0.35
 		while not didStart and tick() < deadline do
+			if not shouldCast() then return false end
 			for track in pairs(playingActionTracks()) do
 				if not before[track] then
 					started[track] = true
@@ -4878,83 +4882,31 @@ AutoSellTab:CreateSlider({
 })
 local SettingsTab = Window:CreateTab("Settings", 4483362458)
 
--- Anti-AFK (non-mouse) - default enabled
+-- Anti-AFK from the supplied script: respond only when Roblox raises Idled.
 do
-    local VirtualInputManager = game:GetService("VirtualInputManager")
-    local ContextActionService = game:GetService("ContextActionService")
+	local VirtualUser = game:GetService("VirtualUser")
+	local antiAfk = { enabled = true }
+	local idleConnection = LocalPlayer.Idled:Connect(function()
+		if not antiAfk.enabled then return end
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end)
 
-    local antiAfk = {
-        enabled = true,
-        running = false,
-        interval = 60,
-        key = Enum.KeyCode.ButtonR3,
-        bindName = "PVB_AntiAFK_Sink",
-    }
-
-    local function AA_BindSink()
-        pcall(function() ContextActionService:UnbindAction(antiAfk.bindName) end)
-        pcall(function()
-            ContextActionService:BindAction(antiAfk.bindName, function()
-                return Enum.ContextActionResult.Sink
-            end, false, antiAfk.key)
-        end)
-    end
-
-    local function AA_UnbindSink()
-        pcall(function() ContextActionService:UnbindAction(antiAfk.bindName) end)
-    end
-
-    local function AA_Tap()
-        pcall(function() VirtualInputManager:SendKeyEvent(true, antiAfk.key, false, game) end)
-        task.wait(0.06)
-        pcall(function() VirtualInputManager:SendKeyEvent(false, antiAfk.key, false, game) end)
-    end
-
-    local function AA_Start()
-        if antiAfk.running then return end
-        antiAfk.running = true
-        AA_BindSink()
-        task.spawn(function()
-            while antiAfk.enabled do
-                AA_Tap()
-                local waitFor = (antiAfk.interval or 60) + math.random(-2, 2)
-                if waitFor < 10 then waitFor = 10 end
-                for _ = 1, waitFor * 10 do
-                    if not antiAfk.enabled then break end
-                    task.wait(0.1)
-                end
-            end
-            antiAfk.running = false
-            AA_UnbindSink()
-        end)
-    end
-
-    local AntiAFKSection = SettingsTab:CreateSection("Anti-AFK")
-    local AntiAfkToggle = SettingsTab:CreateToggle({
-        Name = "Enable Anti-AFK",
-        CurrentValue = true,
-        Flag = "EnableAntiAFK",
-        Callback = function(v)
-            antiAfk.enabled = v and true or false
-            if v then AA_Start() end
-        end,
-    })
-    SettingsTab:CreateSlider({
-        Name = "AFK Tap Interval (sec)",
-        Range = {30, 180},
-        Increment = 5,
-        CurrentValue = 60,
-        Flag = "AntiAFK_Interval",
-        Callback = function(v)
-            local n = tonumber(v)
-            if n and n >= 10 then antiAfk.interval = n end
-        end,
-    })
-
-    onUnload(function() antiAfk.enabled = false end)
-
-    -- Ensure default-enabled behavior on first load
-    if antiAfk.enabled then AA_Start() end
+	SettingsTab:CreateSection("Anti-AFK")
+	SettingsTab:CreateToggle({
+		Name = "Enable Anti-AFK",
+		CurrentValue = true,
+		Flag = "EnableAntiAFK",
+		Callback = function(v)
+			antiAfk.enabled = v and true or false
+		end,
+	})
+	onUnload(function()
+		antiAfk.enabled = false
+		if idleConnection.Connected then idleConnection:Disconnect() end
+	end)
 end
 
 
@@ -4963,49 +4915,6 @@ end
 -- loads this script again from the link below, and your saved settings come back with it.
 -- Rejoining from the Roblox menu doesn't count as a teleport; for that, put the script in your
 -- executor's autoexec folder.
-do
-	local SCRIPT_URL = "https://raw.githubusercontent.com/Ambatron132/Proxy/refs/heads/main/aw.lua"
-
-	local queueTeleport = (type(queue_on_teleport) == "function" and queue_on_teleport)
-		or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
-		or (type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" and fluxus.queue_on_teleport)
-		or nil
-
-	local loader = string.format([[
-		if not game:IsLoaded() then game.Loaded:Wait() end
-		task.wait(2)
-		local env = (type(getgenv) == "function" and getgenv()) or _G
-		env.ForgeFarmAutoLoad = true
-		loadstring(game:HttpGet(%q))()
-	]], SCRIPT_URL)
-
-	if queueTeleport then
-		local queued = false
-		local teleportConn = LocalPlayer.OnTeleport:Connect(function(state)
-			if unloadState.unloaded then return end
-			-- The teleport state fires several times, and a teleport can fail and be retried. A queued loader stays
-			-- queued until a teleport really happens, so it is queued once and never again by this copy; queuing
-			-- again after a failed teleport is what made the script load two or three times.
-			if queued then return end
-			queued = true
-			pcall(queueTeleport, loader)
-		end)
-		onUnload(function()
-			teleportConn:Disconnect()
-		end)
-	else
-		task.delay(6, function()
-			if unloadState.unloaded then return end
-			pcall(function()
-				Rayfield:Notify({
-					Title = "Auto Execute",
-					Content = "This executor has no queue_on_teleport. Put the script in your executor's autoexec folder instead.",
-					Duration = 6,
-				})
-			end)
-		end)
-	end
-end
 
 -- UNLOAD
 -- Stops every feature, removes everything the script drew, releases held keys, puts the game's hooked
