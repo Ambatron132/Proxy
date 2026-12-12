@@ -4916,6 +4916,50 @@ end
 -- Rejoining from the Roblox menu doesn't count as a teleport; for that, put the script in your
 -- executor's autoexec folder.
 
+do
+	local SCRIPT_URL = "https://raw.githubusercontent.com/Ambatron132/Proxy/refs/heads/main/aw.lua"
+
+	local queueTeleport = (type(queue_on_teleport) == "function" and queue_on_teleport)
+		or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+		or (type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" and fluxus.queue_on_teleport)
+		or nil
+
+	local loader = string.format([[
+		if not game:IsLoaded() then game.Loaded:Wait() end
+		task.wait(2)
+		local env = (type(getgenv) == "function" and getgenv()) or _G
+		env.ForgeFarmAutoLoad = true
+		loadstring(game:HttpGet(%q))()
+	]], SCRIPT_URL)
+
+	if queueTeleport then
+		local queued = false
+		local teleportConn = LocalPlayer.OnTeleport:Connect(function(state)
+			if unloadState.unloaded then return end
+			-- The teleport state fires several times, and a teleport can fail and be retried. A queued loader stays
+			-- queued until a teleport really happens, so it is queued once and never again by this copy; queuing
+			-- again after a failed teleport is what made the script load two or three times.
+			if queued then return end
+			queued = true
+			pcall(queueTeleport, loader)
+		end)
+		onUnload(function()
+			teleportConn:Disconnect()
+		end)
+	else
+		task.delay(6, function()
+			if unloadState.unloaded then return end
+			pcall(function()
+				Rayfield:Notify({
+					Title = "Auto Execute",
+					Content = "This executor has no queue_on_teleport. Put the script in your executor's autoexec folder instead.",
+					Duration = 6,
+				})
+			end)
+		end)
+	end
+end
+
 -- UNLOAD
 -- Stops every feature, removes everything the script drew, releases held keys, puts the game's hooked
 -- functions back, then closes the menu. Also runs automatically if the script is executed again.
